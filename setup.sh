@@ -1,0 +1,313 @@
+#!/usr/bin/env bash
+# ============================================================================
+# Home lab on WSL2 + Docker Desktop
+#   k3d (3 servers + 2 agents, embedded etcd = HA control plane)
+#   + Terraform (bootstrap only) + ArgoCD + GitOps
+#   with an in-cluster Gitea (self-contained Git source of truth)
+#   and the floci AWS emulator deployed as plain GitOps-managed manifests.
+#
+# Usage:
+#   ./setup.sh                  create/refresh everything (idempotent)
+#   ./setup.sh --install-tools  also install missing CLI tools first
+#   ./setup.sh --destroy        terraform destroy + delete the k3d cluster
+#
+# First run takes ~5-10 minutes (image pulls) and about 8 GB of your 24 GB.
+#
+# Names are deliberately fixed (cluster "homelab", git user "gitea-admin",
+# repo "homelab") so that every file in this kit agrees. To rename anything,
+# change it consistently here, in k3d-config.yaml and in gitops-seed/.
+# ============================================================================
+set -euo pipefail
+
+export PATH="$HOME/.local/bin:$PATH"
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+CLUSTER_NAME="homelab"
+GITEA_USER="gitea-admin"
+REPO_NAME="homelab"
+K3D_CONTEXT="k3d-${CLUSTER_NAME}"
+ENV_FILE="${SCRIPT_DIR}/.homelab.env"
+HOSTS_LINE="127.0.0.1 gitea.homelab.local argocd.homelab.local demo.homelab.local"
+
+log()  { printf '\033[1;34m[homelab]\033[0m %s\n' "$*"; }
+warn() { printf '\033[1;33m[warn]\033[0m %s\n' "$*"; }
+die()  { printf '\033[1;31m[error]\033[0m %s\n' "$*" >&2; exit 1; }
+
+usage() {
+  cat <<'USAGE'
+usage: ./setup.sh [--install-tools] [--destroy]
+
+  (no args)        create/refresh the whole home lab (idempotent, safe to re-run)
+  --install-tools  install missing CLIs (k3d, kubectl, helm, terraform) first
+  --destroy        terraform destroy + delete the k3d cluster
+USAGE
+}
+
+ACTION="setup"
+INSTALL_TOOLS=false
+for arg in "$@"; do
+  case "$arg" in
+    --install-tools) INSTALL_TOOLS=true ;;
+    --destroy)       ACTION="destroy" ;;
+    -h|--help)       usage; exit 0 ;;
+    *)               usage; die "unknown argument: $arg" ;;
+  esac
+done
+
+# ----------------------------------------------------------------------------
+# Tools
+# ----------------------------------------------------------------------------
+install_tools() {
+  local arch
+  arch="$(uname -m)"
+  case "$arch" in
+    x86_64) arch="amd64" ;;
+    aarch64) arch="arm64" ;;
+    *) die "unsupported architecture: $arch" ;;
+  esac
+  mkdir -p "$HOME/.local/bin"
+
+  if ! command -v k3d >/dev/null 2>&1; then
+    log "installing k3d"
+    curl -s https://raw.githubusercontent.com/k3d-io/k3d/main/install.sh | bash
+  fi
+  if ! command -v kubectl >/dev/null 2>&1; then
+    log "installing kubectl"
+    local kv
+    kv="$(curl -fsSL https://dl.k8s.io/release/stable.txt)"
+    curl -fsSLo "$HOME/.local/bin/kubectl" "https://dl.k8s.io/release/${kv}/bin/linux/${arch}/kubectl"
+    chmod +x "$HOME/.local/bin/kubectl"
+  fi
+  if ! command -v helm >/dev/null 2>&1; then
+    log "installing helm"
+    curl -fsSL https://raw.githubusercontent.com/helm/helm/main/scripts/get-helm-3 \
+      | USE_SUDO=false HELM_INSTALL_DIR="$HOME/.local/bin" bash
+  fi
+  if ! command -v terraform >/dev/null 2>&1; then
+    log "installing terraform (1.9.8 — swap for any newer version you like)"
+    command -v unzip >/dev/null 2>&1 || sudo apt-get install -y unzip
+    local tmp
+    tmp="$(mktemp -d)"
+    curl -fsSLo "$tmp/tf.zip" "https://releases.hashicorp.com/terraform/1.9.8/terraform_1.9.8_linux_${arch}.zip"
+    unzip -oq "$tmp/tf.zip" -d "$HOME/.local/bin"
+    rm -rf "$tmp"
+  fi
+}
+
+preflight() {
+  local missing=() c
+  for c in "$@"; do
+    command -v "$c" >/dev/null 2>&1 || missing+=("$c")
+  done
+  if [ "${#missing[@]}" -gt 0 ]; then
+    if [ "$INSTALL_TOOLS" = true ]; then
+      install_tools
+      for c in "${missing[@]}"; do
+        command -v "$c" >/dev/null 2>&1 || die "$c still missing after install — check ~/.local/bin is on PATH"
+      done
+    else
+      die "missing tools: ${missing[*]} — re-run with --install-tools"
+    fi
+  fi
+  if [ "$ACTION" = "setup" ]; then
+    docker info >/dev/null 2>&1 || die "Docker daemon not reachable — start Docker Desktop first"
+    if command -v ss >/dev/null 2>&1; then
+      if ss -ltnH 2>/dev/null | awk '{print $4}' | grep -Eq ':(80|443|4566)$'; then
+        warn "something already listens on port 80, 443 or 4566 — Docker port publishing may fail"
+      fi
+    fi
+  fi
+}
+
+# ----------------------------------------------------------------------------
+# Cluster
+# ----------------------------------------------------------------------------
+ensure_cluster() {
+  if k3d cluster list 2>/dev/null | awk 'NR>1{print $1}' | grep -qx "$CLUSTER_NAME"; then
+    log "cluster '$CLUSTER_NAME' already exists — reusing it"
+  else
+    log "creating k3d cluster: 3 servers (embedded etcd) + 2 agents — first run pulls images"
+    k3d cluster create --config "$SCRIPT_DIR/k3d-config.yaml"
+  fi
+  kubectl config use-context "$K3D_CONTEXT" >/dev/null
+
+  log "waiting for all 5 nodes to register and become Ready"
+  local i
+  for i in $(seq 1 30); do
+    [ "$(kubectl get nodes -o name 2>/dev/null | wc -l)" -ge 5 ] && break
+    sleep 2
+  done
+  kubectl wait --for=condition=Ready node --all --timeout=600s >/dev/null
+  log "nodes ready"
+}
+
+# ----------------------------------------------------------------------------
+# Gitea admin password (generated once, reused on re-runs)
+# ----------------------------------------------------------------------------
+ensure_credentials() {
+  if [ -f "$ENV_FILE" ]; then
+    # shellcheck disable=SC1090
+    source "$ENV_FILE"
+    [ -n "${GITEA_PASS:-}" ] || die "$ENV_FILE exists but GITEA_PASS is empty — delete it and re-run"
+  else
+    if command -v openssl >/dev/null 2>&1; then
+      GITEA_PASS="$(openssl rand -hex 16)"
+    else
+      GITEA_PASS="$(head -c 32 /dev/urandom | od -An -tx1 | tr -d ' \n')"
+    fi
+    printf 'GITEA_PASS=%s\n' "$GITEA_PASS" > "$ENV_FILE"
+    chmod 600 "$ENV_FILE"
+    log "generated Gitea admin password (saved to .homelab.env)"
+  fi
+}
+
+ensure_hosts() {
+  if grep -q "gitea.homelab.local" /etc/hosts 2>/dev/null; then return 0; fi
+  log "adding *.homelab.local hostnames to /etc/hosts (needs sudo)"
+  if echo "$HOSTS_LINE" | sudo tee -a /etc/hosts >/dev/null; then
+    log "hosts entry added"
+  else
+    die "could not edit /etc/hosts — add this line manually and re-run: $HOSTS_LINE"
+  fi
+}
+
+# ----------------------------------------------------------------------------
+# Terraform
+# ----------------------------------------------------------------------------
+tf_apply_root() {
+  local dir="$1"
+  log "terraform apply: $dir"
+  (
+    cd "$SCRIPT_DIR/terraform/$dir"
+    terraform init -input=false >/dev/null
+    export TF_VAR_gitea_admin_password="$GITEA_PASS"
+    terraform apply -auto-approve -input=false
+  )
+}
+
+tf_destroy_root() {
+  local dir="$1"
+  log "terraform destroy: $dir"
+  (
+    cd "$SCRIPT_DIR/terraform/$dir"
+    terraform init -input=false >/dev/null
+    export TF_VAR_gitea_admin_password="${GITEA_PASS:-dummy}"
+    terraform destroy -auto-approve -input=false
+  )
+}
+
+# ----------------------------------------------------------------------------
+# Seed the GitOps repo in Gitea, then let ArgoCD converge
+# ----------------------------------------------------------------------------
+seed_gitops_repo() {
+  log "waiting for Gitea to answer on http://gitea.homelab.local"
+  local i
+  for i in $(seq 1 60); do
+    curl -sf -o /dev/null http://gitea.homelab.local/ && break
+    [ "$i" = 60 ] && die "Gitea not reachable after 5 min — inspect: kubectl -n gitea get pods"
+    sleep 5
+  done
+
+  log "creating Git repo '$REPO_NAME' in Gitea (ignored if it already exists)"
+  local code
+  code="$(curl -s -o /dev/null -w '%{http_code}' -X POST \
+    -u "$GITEA_USER:$GITEA_PASS" \
+    -H 'Content-Type: application/json' \
+    -d "{\"name\":\"$REPO_NAME\",\"private\":true,\"default_branch\":\"main\",\"auto_init\":false}" \
+    'http://gitea.homelab.local/api/v1/user/repos' || echo 000)"
+  case "$code" in
+    201|409) ;;
+    *) die "Gitea repo creation failed (HTTP $code) — credentials are in $ENV_FILE" ;;
+  esac
+
+  log "pushing the gitops-seed manifests to Gitea"
+  local build
+  build="$(mktemp -d)"
+  cp -r "$SCRIPT_DIR/gitops-seed/." "$build/"
+  git -C "$build" init -q -b main
+  git -C "$build" add -A
+  git -C "$build" -c user.name=homelab -c user.email=homelab@local commit -qm "gitops seed"
+  git -C "$build" remote add origin \
+    "http://${GITEA_USER}:${GITEA_PASS}@gitea.homelab.local/${GITEA_USER}/${REPO_NAME}.git"
+  git -C "$build" push -q --force -u origin main
+  rm -rf "$build"
+  log "pushed: http://gitea.homelab.local/$GITEA_USER/$REPO_NAME"
+}
+
+wait_for_gitops() {
+  log "waiting for the ArgoCD root app to sync floci + demo (GitOps converge)"
+  local i h s
+  for i in $(seq 1 90); do
+    h="$(kubectl -n argocd get application root -o jsonpath='{.status.health.status}' 2>/dev/null || true)"
+    s="$(kubectl -n argocd get application root -o jsonpath='{.status.sync.status}' 2>/dev/null || true)"
+    if [ "$h" = "Healthy" ] && [ "$s" = "Synced" ]; then
+      log "GitOps converged — everything is in sync"
+      return 0
+    fi
+    if [ "$i" = 90 ]; then
+      warn "root app not fully synced yet (health=${h:-?} sync=${s:-?}) — watch it at http://argocd.homelab.local"
+      return 0
+    fi
+    sleep 10
+  done
+}
+
+print_summary() {
+  local argopass
+  argopass="$(kubectl -n argocd get secret argocd-initial-admin-secret -o jsonpath='{.data.password}' | base64 -d)"
+  command -v aws >/dev/null 2>&1 || warn "aws CLI not found — install it to poke floci (pipx install awscli)"
+  cat <<EOF
+
+----------------------------------------------------------------------
+ Home lab is up!   (cluster: $CLUSTER_NAME — 3 servers + 2 agents)
+
+   ArgoCD UI    http://argocd.homelab.local
+                  user: admin   password: $argopass
+   Gitea        http://gitea.homelab.local
+                  user: $GITEA_USER   password: see .homelab.env
+   Demo app     http://demo.homelab.local
+   floci (AWS)  http://localhost:4566
+
+ Try the AWS emulator (any aws cli):
+   aws --endpoint-url http://localhost:4566 s3 mb s3://test-bucket
+   aws --endpoint-url http://localhost:4566 s3 ls
+
+ Or provision "AWS" resources with Terraform against floci:
+   cd "$SCRIPT_DIR/terraform-aws-demo" && terraform init && terraform apply
+
+ To open the UIs from a Windows browser, add this line to
+ C:\\Windows\\System32\\drivers\\etc\\hosts (elevated PowerShell):
+   $HOSTS_LINE
+
+ Stop for the night (keeps all state):   k3d cluster stop $CLUSTER_NAME
+ Resume next day:                        k3d cluster start $CLUSTER_NAME
+ Full teardown:                          ./setup.sh --destroy
+----------------------------------------------------------------------
+EOF
+}
+
+# ----------------------------------------------------------------------------
+# Main
+# ----------------------------------------------------------------------------
+main() {
+  if [ "$ACTION" = "destroy" ]; then
+    preflight terraform kubectl k3d
+    tf_destroy_root argocd-bootstrap || warn "argocd-bootstrap destroy failed — continuing"
+    tf_destroy_root cluster-services  || warn "cluster-services destroy failed — continuing"
+    k3d cluster delete "$CLUSTER_NAME" || warn "k3d cluster delete failed — is it running?"
+    log "teardown complete (/etc/hosts entries were left in place, they are harmless)"
+    exit 0
+  fi
+
+  preflight docker kubectl k3d terraform helm git curl
+  ensure_cluster
+  ensure_credentials
+  ensure_hosts
+  tf_apply_root cluster-services     # root 1: Gitea + ArgoCD + ingresses
+  seed_gitops_repo                   # create repo + push the seed
+  tf_apply_root argocd-bootstrap     # root 2: repo connection + root app
+  wait_for_gitops
+  print_summary
+}
+
+main "$@"

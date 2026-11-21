@@ -1,0 +1,27 @@
+# k3d cluster definition
+#   2 agents                 = workload nodes
+# Docs: https://k3d.io/v5.x/usage/configfile/
+---
+apiVersion: k3d.io/v1alpha5
+kind: Simple
+metadata:
+  name: homelab
+servers: 3
+agents: 2
+ports:
+  # host:node@loadbalancer — the k3d nginx LB fronts the server nodes
+  - port: "80:80@loadbalancer"       # traefik ingress  -> *.homelab.local
+  - port: "443:443@loadbalancer"     # traefik ingress  -> *.homelab.local (tls)
+  - port: "4566:34566@loadbalancer"  # floci NodePort   -> AWS emulator on localhost:4566
+volumes:
+  # Give agent-0 the host Docker socket so the floci pod can spawn
+  # Lambda containers / its web console as sibling containers.
+  # If you rename the cluster, update the nodeSelector in
+  # gitops-seed/manifests/floci/deployment.yaml to match.
+  - volume: /var/run/docker.sock:/var/run/docker.sock
+    nodeFilters:
+      - agent:0
+options:
+  kubeconfig:
+    updateDefaultKubeconfig: true
+    switchCurrentContext: true

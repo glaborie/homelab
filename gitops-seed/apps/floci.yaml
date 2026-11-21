@@ -1,0 +1,23 @@
+# ArgoCD Application: floci (the AWS emulator)
+# Managed by the root app (app-of-apps). Change anything here, push to Gitea,
+# and ArgoCD reconciles the cluster within ~3 minutes.
+apiVersion: argoproj.io/v1alpha1
+kind: Application
+metadata:
+  name: floci
+  namespace: argocd
+spec:
+  project: default
+  source:
+    repoURL: http://gitea-http.gitea.svc.cluster.local:3000/gitea-admin/homelab.git
+    targetRevision: main
+    path: manifests/floci
+  destination:
+    server: https://kubernetes.default.svc
+    namespace: floci
+  syncPolicy:
+    automated:
+      prune: true
+      selfHeal: true
+    syncOptions:
+      - CreateNamespace=true

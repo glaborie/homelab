@@ -1,0 +1,53 @@
+# floci — the AWS emulator (drop-in LocalStack replacement, :4566)
+# https://github.com/floci-io/floci
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: floci
+  namespace: floci
+  labels:
+    app: floci
+spec:
+  replicas: 1 # state lives in the pod — keep it at 1
+  selector:
+    matchLabels:
+      app: floci
+  template:
+    metadata:
+      labels:
+        app: floci
+    spec:
+      # Only agent-0 has the host docker socket mounted (see k3d-config.yaml),
+      # which floci needs for Lambda containers and its web console.
+      nodeSelector:
+        kubernetes.io/hostname: k3d-homelab-agent-0
+      containers:
+        - name: floci
+          image: floci/floci:latest
+          ports:
+            - name: http
+              containerPort: 4566
+          readinessProbe:
+            tcpSocket:
+              port: http
+            initialDelaySeconds: 2
+            periodSeconds: 3
+          livenessProbe:
+            tcpSocket:
+              port: http
+            initialDelaySeconds: 10
+            periodSeconds: 10
+          resources:
+            requests:
+              cpu: 100m
+              memory: 128Mi
+            limits:
+              memory: 1Gi
+          volumeMounts:
+            - name: docker-socket
+              mountPath: /var/run/docker.sock
+      volumes:
+        - name: docker-socket
+          hostPath:
+            path: /var/run/docker.sock
+            type: Socket
