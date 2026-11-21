@@ -1,17 +1,17 @@
-# NodePort 34566 is mapped to localhost:4566 by the k3d loadbalancer
-# (see k3d-config.yaml). Inside the cluster use:
+# Plain ClusterIP — floci is exposed through the traefik ingress at
+# http://floci.homelab.local (see ingress.yaml). Inside the cluster:
 #   http://floci.floci.svc.cluster.local:4566
+# NOTE: never use a NodePort here unless it is in 30000-32767 — the API
+# server rejects anything outside that range and the app wedges on sync.
 apiVersion: v1
 kind: Service
 metadata:
   name: floci
   namespace: floci
 spec:
-  type: NodePort
   selector:
     app: floci
   ports:
     - name: http
       port: 4566
       targetPort: http
-      nodePort: 34566

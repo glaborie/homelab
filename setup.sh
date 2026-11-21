@@ -27,7 +27,7 @@ GITEA_USER="gitea-admin"
 REPO_NAME="homelab"
 K3D_CONTEXT="k3d-${CLUSTER_NAME}"
 ENV_FILE="${SCRIPT_DIR}/.homelab.env"
-HOSTS_LINE="127.0.0.1 gitea.homelab.local argocd.homelab.local demo.homelab.local"
+HOSTS_LINE="127.0.0.1 gitea.homelab.local argocd.homelab.local demo.homelab.local floci.homelab.local"
 
 log()  { printf '\033[1;34m[homelab]\033[0m %s\n' "$*"; }
 warn() { printf '\033[1;33m[warn]\033[0m %s\n' "$*"; }
@@ -285,11 +285,11 @@ print_summary() {
    Gitea        http://gitea.homelab.local
                   user: $GITEA_USER   password: see .homelab.env
    Demo app     http://demo.homelab.local
-   floci (AWS)  http://localhost:4566
+   floci (AWS)  http://floci.homelab.local
 
  Try the AWS emulator (any aws cli):
-   aws --endpoint-url http://localhost:4566 s3 mb s3://test-bucket
-   aws --endpoint-url http://localhost:4566 s3 ls
+   aws --endpoint-url http://floci.homelab.local s3 mb s3://test-bucket
+   aws --endpoint-url http://floci.homelab.local s3 ls
 
  Or provision "AWS" resources with Terraform against floci:
    cd "$SCRIPT_DIR/terraform-aws-demo" && terraform init && terraform apply

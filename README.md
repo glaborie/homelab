@@ -1,0 +1,142 @@
+# homelab
+
+A fully self-contained home lab that runs on one machine (WSL2 + Docker
+Desktop) and needs no external accounts — no GitHub, no AWS, no cloud. It
+stands up a highly available Kubernetes cluster, bootstraps a GitOps
+pipeline with an **in-cluster Gitea** as the Git source of truth, and runs
+**floci** (a drop-in LocalStack replacement) so you can practice
+"Terraform against AWS" entirely offline.
+
+```
+k3d cluster (3 servers + 2 agents)
+ └─ Terraform installs:      Gitea (Git) + ArgoCD (GitOps engine)
+     └─ gitops-seed/ pushed into Gitea as repo "homelab"
+         └─ ArgoCD root app (app-of-apps) watches apps/
+             ├─ Application "floci"  → AWS emulator   (manifests/floci)
+             └─ Application "demo"   → nginx demo app (manifests/demo)
+```
+
+From bootstrap onwards you change the cluster by **pushing to Gitea** —
+no `kubectl apply`. Terraform is bootstrap-only, by design.
+
+## Quickstart
+
+```bash
+./setup.sh                   # create/refresh everything (idempotent)
+./setup.sh --install-tools  # also install k3d/kubectl/helm/terraform first
+./setup.sh --destroy        # terraform destroy + delete the k3d cluster
+```
+
+First run takes ~5–10 minutes (image pulls) and ~8 GB of RAM. Requires
+Docker Desktop running and ports 80/443 free on the host.
+
+When it finishes, everything is reachable on `*.homelab.local` hostnames
+(setup.sh adds them to `/etc/hosts`; for a Windows browser add the same
+line to `C:\Windows\System32\drivers\etc\hosts`):
+
+| URL | What | Credentials |
+|-----|------|-------------|
+| http://argocd.homelab.local | ArgoCD UI | `admin` / `kubectl -n argocd get secret argocd-initial-admin-secret -o jsonpath='{.data.password}' \| base64 -d` |
+| http://gitea.homelab.local | Gitea (GitOps source of truth) | `gitea-admin` / `.homelab.env` |
+| http://demo.homelab.local | nginx demo app (proves the loop) | — |
+| http://floci.homelab.local | AWS emulator | any non-empty AWS key |
+
+## Repository layout
+
+```
+setup.sh                     Orchestrator: cluster → terraform → seed → converge
+k3d-config.yaml               k3d cluster: 3 servers (embedded etcd = HA) + 2
+                             agents; host 80/443 → traefik LB; docker.sock → agent-0
+.homelab.env                  Gitea admin password (generated once, chmod 600)
+gitops-seed/                  What gets pushed into Gitea — the live config
+  apps/                       ArgoCD Applications (floci, demo) watched by root app
+  manifests/floci/           floci: Deployment + ClusterIP Service + Ingress
+  manifests/demo/            nginx: Namespace/Deployment/Service/Ingress
+terraform/
+  cluster-services/          Root 1: helm-release Gitea + ArgoCD, Gitea ingress
+  argocd-bootstrap/           Root 2: ArgoCD repo secret + ingress + root Application
+terraform-aws-demo/          Standalone root: S3 bucket + DynamoDB table via the
+                             AWS provider pointed at floci (fake credentials)
+```
+
+Two Terraform roots exist on purpose: `argocd-bootstrap` uses
+`kubernetes_manifest` for the `Application` CRD, which only exists after
+root 1 has installed ArgoCD. `setup.sh` always applies them in order.
+
+## What setup.sh does, in order
+
+1. **Preflight** — checks Docker + CLIs are present (warns if 80/443/4566 busy).
+2. **Cluster** — `k3d cluster create` from `k3d-config.yaml` unless it
+   already exists, then waits for all 5 nodes Ready.
+3. **Credentials** — generates the Gitea admin password once into
+   `.homelab.env` (reused on re-runs).
+4. **Hosts** — appends the four `*.homelab.local` hostnames as
+   `127.0.0.1` entries to `/etc/hosts` (needs sudo once).
+5. **Helm repos** — adds gitea/argo/bitnami/dandydeveloper indexes. The
+   helm provider resolves *every* chart in `Chart.lock`, including
+   subcharts disabled in values, so all four must be cached first.
+6. **`terraform/cluster-services`** — installs Gitea (sqlite, no postgres/
+   redis/memcached subcharts, data on a 5Gi local-path PVC) and ArgoCD
+   (insecure server, plain HTTP behind traefik), plus Gitea's ingress.
+7. **Seed** — creates the private repo `homelab` in Gitea via the API,
+   then force-pushes `gitops-seed/` as branch `main`.
+8. **`terraform/argocd-bootstrap`** — registers the Gitea repo with
+   ArgoCD (labeled secret), adds ArgoCD's ingress, and creates the root
+   `Application` that watches `apps/`.
+9. **Wait for converge** — polls until the root app reports
+   Healthy/Synced, then prints URLs, passwords and next steps.
+
+Steady state: the root app syncs `apps/` → child Applications → each
+child syncs its `manifests/` folder with `prune` + `selfHeal`. To change
+anything running in the cluster, edit files under `gitops-seed/`, push
+to Gitea (`http://gitea.homelab.local/gitea-admin/homelab.git`), and
+ArgoCD converges within ~3 minutes.
+
+## Trying the AWS emulator
+
+With any `aws` CLI:
+
+```bash
+aws --endpoint-url http://floci.homelab.local s3 mb s3://test-bucket
+aws --endpoint-url http://floci.homelab.local s3 ls
+```
+
+Or provision "AWS" resources with Terraform:
+
+```bash
+cd terraform-aws-demo && terraform init && terraform apply
+# creates bucket "homelab-demo-bucket" + DynamoDB "homelab-demo-table"
+```
+
+The AWS provider is pointed at floci via `endpoints` with `access_key =
+"test"` — any non-empty credentials work; no real AWS account is touched.
+
+## Day-2 operations
+
+```bash
+k3d cluster stop homelab    # stop for the night (keeps all state)
+k3d cluster start homelab   # resume next day
+./setup.sh                  # safe to re-run any time (idempotent)
+./setup.sh --destroy       # full teardown (leaves /etc/hosts entries)
+```
+
+## Caveats and sharp edges
+
+- **Secrets in this repo**: `.homelab.env` (the Gitea admin password) is
+  tracked in git — the `.gitignore` pattern `.env` does not match it.
+  The password also lives in plaintext inside the committed
+  `terraform.tfstate` files. Fine for an offline lab on one machine;
+  strip/rotate both before this repo ever leaves it.
+- **floci is single-replica and stateful-in-pod**: pinned to node
+  `k3d-homelab-agent-0` (the only node with the Docker socket), state
+  lives in the pod, and the image tag is unpinned (`latest`). Pod
+  recreation or a node change loses emulator state.
+- **Gitea data survives `cluster stop/start`** (local-path PVC) but is
+  **lost on `cluster delete`** — re-running `setup.sh` re-seeds the repo
+  from `gitops-seed/`, so only unpushed changes would be gone.
+- **NodePort range**: floci's Service must stay ClusterIP (or use a
+  NodePort within 30000–32767) — the API server rejects anything else
+  and the ArgoCD app wedges on sync.
+- **Fixed names**: cluster `homelab`, user `gitea-admin`, repo `homelab`
+  are assumed by every file. Renaming means touching `setup.sh`,
+  `k3d-config.yaml` and `gitops-seed/` together.

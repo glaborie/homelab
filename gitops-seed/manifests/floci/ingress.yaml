@@ -1,0 +1,21 @@
+# floci answers as "AWS" on http://floci.homelab.local (plain HTTP via
+# the traefik ingress, same pattern as gitea/argocd/demo).
+#   aws --endpoint-url http://floci.homelab.local s3 ls
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: floci
+  namespace: floci
+spec:
+  ingressClassName: traefik
+  rules:
+    - host: floci.homelab.local
+      http:
+        paths:
+          - path: /
+            pathType: Prefix
+            backend:
+              service:
+                name: floci
+                port:
+                  number: 4566

@@ -1,5 +1,10 @@
-# k3d cluster definition — 3 servers (embedded etcd, HA) + 2 agents
-# Docs: https://k3d.io/v5.x/usage/configfile/
+# k3d cluster definition
+#   3 servers = HA control plane. k3d passes --cluster-init to the first
+#               server automatically whenever servers > 1, giving embedded
+#               etcd with a quorum of 2 — no extra config needed.
+#               (clusterInit is a CLI-only flag, NOT a valid key here.)
+#   2 agents  = workload nodes
+# Docs: https://k3d.io/v5.x/usage/configfile/ and .../usage/multiserver/
 ---
 apiVersion: k3d.io/v1alpha5
 kind: Simple
@@ -8,18 +13,23 @@ metadata:
 servers: 3
 agents: 2
 ports:
-  # config-file dialect: filter is a separate nodeFilters key
-  # ("@loadbalancer" is CLI-only syntax and gets rejected here)
-  - port: "80:80"
+  # Config-file dialect: the filter is a SEPARATE nodeFilters key.
+  # The "@loadbalancer" suffix is CLI-only syntax and gets rejected here.
+  # Flow: host port -> k3d nginx LB -> server nodes (traefik hostPort /
+  # kube-proxy NodePort).
+  - port: "80:80"                    # traefik ingress  -> *.homelab.local
     nodeFilters:
       - loadbalancer
-  - port: "443:443"
+  - port: "443:443"                  # traefik ingress  -> *.homelab.local (tls)
     nodeFilters:
       - loadbalancer
-  - port: "4566:34566"
-    nodeFilters:
-      - loadbalancer
+  # floci rides the ingress on :80 as floci.homelab.local — no dedicated
+  # port map needed. (A NodePort would have to live in 30000-32767.)
 volumes:
+  # Give agent-0 the host Docker socket so the floci pod can spawn
+  # Lambda containers / its web console as sibling containers.
+  # If you rename the cluster, update the nodeSelector in
+  # gitops-seed/manifests/floci/deployment.yaml to match.
   - volume: /var/run/docker.sock:/var/run/docker.sock
     nodeFilters:
       - agent:0

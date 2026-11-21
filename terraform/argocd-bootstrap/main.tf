@@ -64,6 +64,9 @@ resource "kubernetes_secret" "gitea_repo" {
     }
   }
 
+  # NOTE: the kubernetes_secret resource has no string_data argument
+  # (that's the k8s API field, stringData). Use data with base64encode —
+  # the values must arrive pre-encoded, exactly like kubectl's Secret.data.
   data = {
     type     = base64encode("git")
     url      = base64encode(local.repo_url)
