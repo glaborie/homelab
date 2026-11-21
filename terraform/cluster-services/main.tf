@@ -110,9 +110,14 @@ resource "helm_release" "argocd" {
   timeout = 900
 
   values = [yamlencode({
-    server = {
-      # plain HTTP behind the traefik ingress on localhost:80
-      insecure = true
+    # plain HTTP behind the traefik ingress on localhost:80. ArgoCD v3
+    # reads this from the cmd-params ConfigMap; the legacy top-level
+    # server.insecure key is ignored by chart >= 10 and the server
+    # falls back to secure mode (http->https redirect loop).
+    configs = {
+      params = {
+        "server.insecure" = true
+      }
     }
   })]
 }
