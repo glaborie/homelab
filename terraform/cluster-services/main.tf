@@ -68,6 +68,9 @@ resource "helm_release" "gitea" {
   create_namespace = true
   repository       = "https://dl.gitea.com/charts/"
   chart            = "gitea"
+  # pinned to the deployed version — floating chart versions silently
+  # shift values keys (this release runs the chart-default subcharts)
+  version = "12.7.0"
 
   wait    = true
   timeout = 600
@@ -105,6 +108,9 @@ resource "helm_release" "argocd" {
   create_namespace = true
   repository       = "https://argoproj.github.io/argo-helm"
   chart            = "argo-cd"
+  # pinned to the deployed version — chart 10 dropped the legacy
+  # server.insecure values key, which broke the http ingress (see below)
+  version = "10.18.2"
 
   wait    = true
   timeout = 900
