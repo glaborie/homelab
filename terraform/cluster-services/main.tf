@@ -236,6 +236,13 @@ resource "helm_release" "argocd" {
     configs = {
       params = {
         "server.insecure" = true
+        # dex runs plain HTTP (dex.extraArgs --disable-tls); without these
+        # argocd-server keeps talking https to argocd-dex-server:5556, so
+        # every login succeeds at the callback and is then rejected during
+        # token verification -> bounced back to /login. The address must be
+        # scheme-less: DexServerAddressWithProtocol leaves "://" untouched.
+        "server.dex.server"           = "argocd-dex-server:5556"
+        "server.dex.server.plaintext" = "true"
       }
       cm = {
         url = "https://argocd.homelab.local"
