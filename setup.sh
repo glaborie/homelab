@@ -253,6 +253,24 @@ seed_gitops_repo() {
   log "pushed: http://gitea.homelab.local/$GITEA_USER/$REPO_NAME"
 }
 
+# ----------------------------------------------------------------------------
+# TLS: publish the mkcert wildcard cert as 'homelab-tls' in the app namespaces
+# ----------------------------------------------------------------------------
+ensure_tls_secrets() {
+  local tls_dir="$HOME/.local/share/homelab-tls" ns
+  if [ ! -f "$tls_dir/homelab.pem" ]; then
+    warn "no mkcert cert in $tls_dir — https keeps the self-signed default (see README: HTTPS)"
+    return 0
+  fi
+  log "publishing the mkcert wildcard cert as secret 'homelab-tls'"
+  for ns in gitea argocd floci demo; do
+    kubectl create secret tls homelab-tls -n "$ns" \
+      --cert="$tls_dir/homelab.pem" \
+      --key="$tls_dir/homelab-key.pem" \
+      --dry-run=client -o yaml | kubectl apply -f - >/dev/null
+  done
+}
+
 wait_for_gitops() {
   log "waiting for the ArgoCD root app to sync floci + demo (GitOps converge)"
   local i h s
@@ -328,6 +346,7 @@ main() {
   seed_gitops_repo                   # create repo + push the seed
   tf_apply_root argocd-bootstrap     # root 2: repo connection + root app
   wait_for_gitops
+  ensure_tls_secrets
   print_summary
 }
 

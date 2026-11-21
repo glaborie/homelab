@@ -142,6 +142,11 @@ resource "kubernetes_manifest" "gitea_ingress" {
     }
     spec = {
       ingressClassName = "traefik"
+      # mkcert wildcard cert, pre-created by setup.sh (homelab-tls)
+      tls = [{
+        hosts      = ["gitea.homelab.local"]
+        secretName = "homelab-tls"
+      }]
       rules = [{
         host = "gitea.homelab.local"
         http = {

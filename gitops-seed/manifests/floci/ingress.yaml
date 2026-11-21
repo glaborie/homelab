@@ -8,6 +8,12 @@ metadata:
   namespace: floci
 spec:
   ingressClassName: traefik
+  # mkcert wildcard cert (secret pre-created by setup.sh); plain http
+  # keeps working — no forced redirect, the aws CLI still uses http://.
+  tls:
+    - hosts:
+        - floci.homelab.local
+      secretName: homelab-tls
   rules:
     - host: floci.homelab.local
       http:

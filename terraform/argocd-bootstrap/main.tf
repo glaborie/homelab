@@ -86,6 +86,11 @@ resource "kubernetes_manifest" "argocd_ingress" {
     }
     spec = {
       ingressClassName = "traefik"
+      # mkcert wildcard cert, pre-created by setup.sh (homelab-tls)
+      tls = [{
+        hosts      = ["argocd.homelab.local"]
+        secretName = "homelab-tls"
+      }]
       rules = [{
         host = "argocd.homelab.local"
         http = {

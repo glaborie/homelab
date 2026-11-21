@@ -5,6 +5,11 @@ metadata:
   namespace: demo
 spec:
   ingressClassName: traefik
+  # mkcert wildcard cert (secret pre-created by setup.sh)
+  tls:
+    - hosts:
+        - demo.homelab.local
+      secretName: homelab-tls
   rules:
     - host: demo.homelab.local
       http:

@@ -121,6 +121,41 @@ cd terraform-aws-demo && terraform init && terraform apply
 The AWS provider is pointed at floci via `endpoints` with `access_key =
 "test"` — any non-empty credentials work; no real AWS account is touched.
 
+## HTTPS
+
+All `*.homelab.local` UIs serve TLS from a locally-trusted **mkcert**
+wildcard certificate (`homelab.local` + `*.homelab.local`). Plain HTTP keeps
+working — no forced redirects; the aws CLI endpoint and the floci console's
+internal route stay on http.
+
+One-time per machine:
+
+```bash
+# 1. CA + wildcard cert, generated OUTSIDE the repo (never commit keys)
+mkcert -install
+mkcert -cert-file ~/.local/share/homelab-tls/homelab.pem \
+       -key-file  ~/.local/share/homelab-tls/homelab-key.pem \
+       homelab.local "*.homelab.local"
+
+# 2. trust the CA on the Windows side (browser), from PowerShell:
+cp ~/.local/share/mkcert/rootCA.pem /mnt/c/Users/<you>/rootCA.pem
+certutil -user -addstore Root C:\Users\<you>\rootCA.pem
+
+# 3. publish the cert into the cluster (also done by every ./setup.sh run)
+for ns in gitea argocd floci demo; do
+  kubectl create secret tls homelab-tls -n "$ns" \
+    --cert ~/.local/share/homelab-tls/homelab.pem \
+    --key  ~/.local/share/homelab-tls/homelab-key.pem \
+    --dry-run=client -o yaml | kubectl apply -f -
+done
+```
+
+`setup.sh` re-publishes the `homelab-tls` Secret on every run; if the cert
+files are missing it just warns and https falls back to traefik's
+self-signed default. Certs expire after ~27 months — regenerate with the
+same `mkcert` command and re-run `./setup.sh`. Firefox keeps its own trust
+store: import the CA there (`about:certificates`) or accept per-site.
+
 ## Day-2 operations
 
 ```bash
