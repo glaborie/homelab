@@ -176,7 +176,11 @@ the `gitea-ca-bundle` mount, and pods resolve `*.homelab.local` through the
 credentials and registers the Gitea auth source on every run.
 
 Notes: Dex sessions are in-memory, so a dex-server restart just logs you
-out. floci and the demo app remain unauthenticated (localhost-only tools).
+out. After the first dex login (remember-me is pre-checked) the dex session
+cookie lasts 30d (7d idle) and is shared by both apps — logging into one
+makes the other a single click ("LOGIN VIA DEX" / "Sign in with dex") with
+no password. Each app still keeps its own app-session; that's normal OIDC.
+floci and the demo app remain unauthenticated (localhost-only tools).
 
 ## Day-2 operations
 

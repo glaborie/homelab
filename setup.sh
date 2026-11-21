@@ -167,12 +167,14 @@ ensure_credentials() {
     SSO_PASS="$(openssl rand -hex 12)"
     DEX_ARGOCD_SECRET="$(openssl rand -hex 16)"
     DEX_GITEA_SECRET="$(openssl rand -hex 16)"
+    # 32-byte AES key for the dex SSO session cookie (16 bytes hex-encoded)
+    DEX_SESSION_KEY="$(openssl rand -hex 16)"
     # bcrypt via htpasswd; normalize $2y$ -> $2a$ for dex's golang bcrypt
     SSO_PASS_HASH="$(htpasswd -bnBC 10 "" "$SSO_PASS" | tr -d ':\n' | sed 's/^\$2y\$/\$2a\$/')"
     # single-quote the hash: bcrypt values contain $, which bash would
     # otherwise expand when .homelab.env is sourced (corrupting the hash)
     printf "SSO_PASS=%s\nSSO_PASS_HASH='%s'\n" "$SSO_PASS" "$SSO_PASS_HASH" >> "$ENV_FILE"
-    printf 'DEX_ARGOCD_SECRET=%s\nDEX_GITEA_SECRET=%s\n' "$DEX_ARGOCD_SECRET" "$DEX_GITEA_SECRET" >> "$ENV_FILE"
+    printf 'DEX_ARGOCD_SECRET=%s\nDEX_GITEA_SECRET=%s\nDEX_SESSION_KEY=%s\n' "$DEX_ARGOCD_SECRET" "$DEX_GITEA_SECRET" "$DEX_SESSION_KEY" >> "$ENV_FILE"
     log "generated SSO credentials (saved to .homelab.env)"
   fi
   chmod 600 "$ENV_FILE"
@@ -221,6 +223,7 @@ tf_apply_root() {
     export TF_VAR_dex_argocd_client_secret="${DEX_ARGOCD_SECRET:-}"
     export TF_VAR_dex_gitea_client_secret="${DEX_GITEA_SECRET:-}"
     export TF_VAR_dex_user_password_hash="${SSO_PASS_HASH:-}"
+    export TF_VAR_dex_session_key="${DEX_SESSION_KEY:-}"
     terraform apply -auto-approve -input=false
   )
 }
