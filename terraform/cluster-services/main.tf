@@ -234,6 +234,14 @@ resource "helm_release" "argocd" {
     # server.insecure key is ignored by chart >= 10 and the server
     # falls back to secure mode (http->https redirect loop).
     configs = {
+      rbac = {
+        # dex puts the user in the "admins" group; with an empty policy.csv
+        # every SSO user has zero permissions (admin bypasses RBAC, which is
+        # why this only shows up with an SSO login) and the UI lists no apps
+        "policy.csv"     = "g, admins, role:admin"
+        "policy.default" = "role:readonly"
+        "scopes"         = "[groups]"
+      }
       params = {
         "server.insecure" = true
         # dex runs plain HTTP (dex.extraArgs --disable-tls); without these
