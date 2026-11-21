@@ -17,6 +17,11 @@ spec:
       labels:
         app: floci
     spec:
+      # Kubernetes injects docker-link envs for same-namespace services;
+      # for the service named "floci" that is FLOCI_PORT=tcp://<ip>:4566,
+      # which Quarkus cannot parse as an integer port. Service DNS is
+      # all floci needs, so drop the legacy env injection.
+      enableServiceLinks: false
       # Only agent-0 has the host docker socket mounted (see k3d-config.yaml),
       # which floci needs for Lambda containers and its web console.
       nodeSelector:
