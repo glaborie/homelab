@@ -88,17 +88,27 @@ root 1 has installed ArgoCD. `setup.sh` always applies them in order.
 
 Steady state: the root app syncs `apps/` → child Applications → each
 child syncs its `manifests/` folder with `prune` + `selfHeal`. To change
-anything running in the cluster, edit files under `gitops-seed/`, push
-to Gitea (`http://gitea.homelab.local/gitea-admin/homelab.git`), and
-ArgoCD converges within ~3 minutes.
+anything running in the cluster, edit files under `gitops-seed/` and
+re-run `./setup.sh` — it re-seeds their content into Gitea and waits for
+convergence. Note the Gitea repo's root IS the contents of `gitops-seed/`
+(`apps/`, `manifests/`), not this whole repo: pushing the full repo moves
+those paths under `gitops-seed/` and every ArgoCD app fails with
+"app path does not exist".
 
 ## Trying the AWS emulator
+
+One-time setup on your machine — floci ignores the values, but the aws CLI
+refuses to run without some credential config:
+
+```bash
+aws configure --profile floci   # any values, e.g. test / test / us-east-1
+```
 
 With any `aws` CLI:
 
 ```bash
-aws --endpoint-url http://floci.homelab.local s3 mb s3://test-bucket
-aws --endpoint-url http://floci.homelab.local s3 ls
+aws --profile floci --endpoint-url http://floci.homelab.local s3 mb s3://test-bucket
+aws --profile floci --endpoint-url http://floci.homelab.local s3 ls
 ```
 
 Or provision "AWS" resources with Terraform:

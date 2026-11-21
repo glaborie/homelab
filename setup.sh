@@ -287,9 +287,10 @@ print_summary() {
    Demo app     http://demo.homelab.local
    floci (AWS)  http://floci.homelab.local
 
- Try the AWS emulator (any aws cli):
-   aws --endpoint-url http://floci.homelab.local s3 mb s3://test-bucket
-   aws --endpoint-url http://floci.homelab.local s3 ls
+ Try the AWS emulator (one-time: aws configure --profile floci,
+   any values work, e.g. test / test / us-east-1):
+   aws --profile floci --endpoint-url http://floci.homelab.local s3 mb s3://test-bucket
+   aws --profile floci --endpoint-url http://floci.homelab.local s3 ls
 
  Or provision "AWS" resources with Terraform against floci:
    cd "$SCRIPT_DIR/terraform-aws-demo" && terraform init && terraform apply
