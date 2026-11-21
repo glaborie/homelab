@@ -27,7 +27,7 @@ GITEA_USER="gitea-admin"
 REPO_NAME="homelab"
 K3D_CONTEXT="k3d-${CLUSTER_NAME}"
 ENV_FILE="${SCRIPT_DIR}/.homelab.env"
-HOSTS_LINE="127.0.0.1 gitea.homelab.local argocd.homelab.local demo.homelab.local floci.homelab.local"
+HOSTS_LINE="127.0.0.1 gitea.homelab.local argocd.homelab.local demo.homelab.local floci.homelab.local dex.homelab.local"
 
 log()  { printf '\033[1;34m[homelab]\033[0m %s\n' "$*"; }
 warn() { printf '\033[1;33m[warn]\033[0m %s\n' "$*"; }
@@ -159,6 +159,23 @@ ensure_credentials() {
     chmod 600 "$ENV_FILE"
     log "generated Gitea admin password (saved to .homelab.env)"
   fi
+
+  # SSO: static Dex user + client secrets (generated once, reused)
+  if [ -z "${SSO_PASS:-}" ]; then
+    command -v htpasswd >/dev/null 2>&1 \
+      || die "htpasswd (apache2-utils) is required for SSO credentials: sudo apt-get install -y apache2-utils"
+    SSO_PASS="$(openssl rand -hex 12)"
+    DEX_ARGOCD_SECRET="$(openssl rand -hex 16)"
+    DEX_GITEA_SECRET="$(openssl rand -hex 16)"
+    # bcrypt via htpasswd; normalize $2y$ -> $2a$ for dex's golang bcrypt
+    SSO_PASS_HASH="$(htpasswd -bnBC 10 "" "$SSO_PASS" | tr -d ':\n' | sed 's/^\$2y\$/\$2a\$/')"
+    # single-quote the hash: bcrypt values contain $, which bash would
+    # otherwise expand when .homelab.env is sourced (corrupting the hash)
+    printf "SSO_PASS=%s\nSSO_PASS_HASH='%s'\n" "$SSO_PASS" "$SSO_PASS_HASH" >> "$ENV_FILE"
+    printf 'DEX_ARGOCD_SECRET=%s\nDEX_GITEA_SECRET=%s\n' "$DEX_ARGOCD_SECRET" "$DEX_GITEA_SECRET" >> "$ENV_FILE"
+    log "generated SSO credentials (saved to .homelab.env)"
+  fi
+  chmod 600 "$ENV_FILE"
 }
 
 ensure_hosts() {
@@ -200,6 +217,10 @@ tf_apply_root() {
     cd "$SCRIPT_DIR/terraform/$dir"
     terraform init -input=false >/dev/null
     export TF_VAR_gitea_admin_password="$GITEA_PASS"
+    # SSO values (empty on pre-SSO env files — the vars default to "")
+    export TF_VAR_dex_argocd_client_secret="${DEX_ARGOCD_SECRET:-}"
+    export TF_VAR_dex_gitea_client_secret="${DEX_GITEA_SECRET:-}"
+    export TF_VAR_dex_user_password_hash="${SSO_PASS_HASH:-}"
     terraform apply -auto-approve -input=false
   )
 }
@@ -289,6 +310,25 @@ wait_for_gitops() {
   done
 }
 
+# ----------------------------------------------------------------------------
+# SSO: register Dex as an OIDC auth source in Gitea (idempotent)
+# ----------------------------------------------------------------------------
+ensure_sso_gitea() {
+  # shellcheck disable=SC1090
+  source "$ENV_FILE"
+  if kubectl -n gitea exec deploy/gitea -- gitea admin auth list 2>/dev/null | grep -qw dex; then
+    return 0
+  fi
+  log "registering Dex as an OIDC auth source in Gitea (SSO)"
+  kubectl -n gitea exec deploy/gitea -- gitea admin auth add-oauth \
+    --name dex \
+    --provider openidConnect \
+    --key gitea \
+    --secret "${DEX_GITEA_SECRET:?missing DEX_GITEA_SECRET in $ENV_FILE}" \
+    --auto-discover-url "https://dex.homelab.local/.well-known/openid-configuration" \
+    || warn "Gitea OIDC registration failed — add it via Site Administration -> Authentication Sources (see README: SSO)"
+}
+
 print_summary() {
   local argopass
   argopass="$(kubectl -n argocd get secret argocd-initial-admin-secret -o jsonpath='{.data.password}' | base64 -d)"
@@ -346,6 +386,7 @@ main() {
   seed_gitops_repo                   # create repo + push the seed
   tf_apply_root argocd-bootstrap     # root 2: repo connection + root app
   wait_for_gitops
+  ensure_sso_gitea
   ensure_tls_secrets
   print_summary
 }
