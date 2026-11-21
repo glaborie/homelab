@@ -15,9 +15,22 @@ spec:
       labels:
         app: demo
     spec:
+      serviceAccountName: demo-viewer
       containers:
         - name: web
-          image: nginx:1.27-alpine
+          image: python:3.12-slim
+          command: ["python", "/app/app.py"]
           ports:
             - name: http
-              containerPort: 80
+              containerPort: 8080
+          readinessProbe:
+            httpGet:
+              path: /
+              port: http
+          volumeMounts:
+            - name: app
+              mountPath: /app
+      volumes:
+        - name: app
+          configMap:
+            name: demo-app

@@ -13,7 +13,7 @@ k3d cluster (3 servers + 2 agents)
      └─ gitops-seed/ pushed into Gitea as repo "homelab"
          └─ ArgoCD root app (app-of-apps) watches apps/
              ├─ Application "floci"  → AWS emulator   (manifests/floci)
-             └─ Application "demo"   → nginx demo app (manifests/demo)
+             └─ Application "demo"   → cluster status page (manifests/demo)
 ```
 
 From bootstrap onwards you change the cluster by **pushing to Gitea** —
@@ -38,7 +38,7 @@ line to `C:\Windows\System32\drivers\etc\hosts`):
 |-----|------|-------------|
 | http://argocd.homelab.local | ArgoCD UI | `admin` / `kubectl -n argocd get secret argocd-initial-admin-secret -o jsonpath='{.data.password}' \| base64 -d` |
 | http://gitea.homelab.local | Gitea (GitOps source of truth) | `gitea-admin` / `.homelab.env` |
-| http://demo.homelab.local | nginx demo app (proves the loop) | — |
+| https://demo.homelab.local | cluster status page (nodes, pods, ArgoCD apps; read-only) | — |
 | http://floci.homelab.local | AWS emulator | any non-empty AWS key |
 
 ## Repository layout
@@ -51,7 +51,7 @@ k3d-config.yaml               k3d cluster: 3 servers (embedded etcd = HA) + 2
 gitops-seed/                  What gets pushed into Gitea — the live config
   apps/                       ArgoCD Applications (floci, demo) watched by root app
   manifests/floci/           floci: Deployment + ClusterIP Service + Ingress
-  manifests/demo/            nginx: Namespace/Deployment/Service/Ingress
+  manifests/demo/            read-only status page: Namespace/RBAC/ConfigMap/Deployment/Service/Ingress
 terraform/
   cluster-services/          Root 1: helm-release Gitea + ArgoCD, Gitea ingress
   argocd-bootstrap/           Root 2: ArgoCD repo secret + ingress + root Application

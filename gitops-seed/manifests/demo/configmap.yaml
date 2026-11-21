@@ -1,0 +1,219 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: demo-app
+  namespace: demo
+data:
+  app.py: |
+    #!/usr/bin/env python3
+    """Read-only cluster status page for demo.homelab.local (stdlib only)."""
+
+    import html
+    import json
+    import ssl
+    import sys
+    import time
+    import urllib.request
+    from datetime import datetime, timedelta, timezone
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+    API = "https://kubernetes.default.svc"
+    SA_DIR = "/var/run/secrets/kubernetes.io/serviceaccount"
+    CACHE_TTL = 10  # seconds; the page auto-refreshes every 30s
+    _cache = {"at": 0.0, "data": None}
+
+
+    def _api(path):
+        with open(f"{SA_DIR}/token", encoding="utf-8") as f:
+            token = f.read().strip()
+        req = urllib.request.Request(API + path, headers={"Authorization": "Bearer " + token})
+        ctx = ssl.create_default_context(cafile=f"{SA_DIR}/ca.crt")
+        with urllib.request.urlopen(req, context=ctx, timeout=10) as resp:
+            return json.load(resp)
+
+
+    def _collect():
+        if _cache["data"] and time.time() - _cache["at"] < CACHE_TTL:
+            return _cache["data"]
+        nodes = _api("/api/v1/nodes")["items"]
+        pods = _api("/api/v1/pods")["items"]
+        try:
+            apps = _api("/apis/argoproj.io/v1alpha1/applications")["items"]
+        except Exception:  # ArgoCD CRD missing: show the rest anyway
+            apps = []
+        _cache.update(at=time.time(), data=(nodes, pods, apps))
+        return nodes, pods, apps
+
+
+    def _age(ts):
+        if not ts:
+            return "-"
+        then = datetime.fromisoformat(ts.replace("Z", "+00:00"))
+        seconds = int((datetime.now(timezone.utc) - then).total_seconds())
+        for unit, size in (("d", 86400), ("h", 3600), ("m", 60)):
+            if seconds >= size:
+                return f"{seconds // size}{unit}"
+        return f"{seconds}s"
+
+
+    def _node_ready(node):
+        return any(c["type"] == "Ready" and c["status"] == "True"
+                   for c in node["status"].get("conditions", []))
+
+
+    def _node_roles(node):
+        labels = node["metadata"].get("labels", {})
+        roles = [k.split("/", 1)[1] for k in labels
+                 if k.startswith("node-role.kubernetes.io/")]
+        return ",".join(roles) or "-"
+
+
+    def _pod_ready(pod):
+        statuses = pod["status"].get("containerStatuses") or []
+        total = len(pod["spec"].get("containers", []))
+        return f"{sum(1 for s in statuses if s.get('ready'))}/{total}"
+
+
+    def _pod_restarts(pod):
+        return sum(s.get("restartCount", 0)
+                   for s in pod["status"].get("containerStatuses") or [])
+
+
+    def _pod_state(pod):
+        for s in pod["status"].get("containerStatuses") or []:
+            waiting = s.get("state", {}).get("waiting")
+            if waiting and waiting.get("reason"):
+                return waiting["reason"]  # e.g. CrashLoopBackOff
+        return pod["status"].get("reason") or pod["status"].get("phase") or "?"
+
+
+    def _table(headers, rows):
+        if not rows:
+            return '<p class="muted">nothing here</p>'
+        head = "".join(f"<th>{h}</th>" for h in headers)
+        body = "".join(
+            "<tr>" + "".join(f"<td>{c}</td>" for c in row) + "</tr>" for row in rows
+        )
+        return f"<table><tr>{head}</tr>{body}</table>"
+
+
+    def _badge(text):
+        css = {"Healthy": "ok", "Synced": "ok", "Running": "ok", "True": "ok"}.get(text, "warn")
+        return f'<span class="{css}">{html.escape(text)}</span>'
+
+
+    def render(nodes, pods, apps):
+        nodes_ready = sum(1 for n in nodes if _node_ready(n))
+        pods_running = sum(1 for p in pods if p["status"].get("phase") == "Running")
+        apps_healthy = sum(
+            1 for a in apps
+            if a.get("status", {}).get("health", {}).get("status") == "Healthy")
+
+        node_rows = [[
+            html.escape(n["metadata"]["name"]),
+            _badge("True" if _node_ready(n) else "NotReady"),
+            html.escape(_node_roles(n)),
+            html.escape(n["status"]["nodeInfo"]["kubeletVersion"]),
+            _age(n["metadata"]["creationTimestamp"]),
+        ] for n in sorted(nodes, key=lambda n: n["metadata"]["name"])]
+
+        pod_rows = [[
+            html.escape(p["metadata"].get("namespace", "-")),
+            html.escape(p["metadata"]["name"]),
+            _pod_ready(p),
+            html.escape(_pod_state(p)),
+            str(_pod_restarts(p)),
+            _age(p["metadata"]["creationTimestamp"]),
+            html.escape(p["spec"].get("nodeName", "-")),
+        ] for p in sorted(pods, key=lambda p: (p["metadata"].get("namespace", ""),
+                                                p["metadata"]["name"]))]
+
+        app_rows = [[
+            html.escape(a["metadata"]["name"]),
+            _badge(a.get("status", {}).get("sync", {}).get("status", "?")),
+            _badge(a.get("status", {}).get("health", {}).get("status", "?")),
+            html.escape((a.get("status", {}).get("sync", {}).get("revision") or "-")[:7]),
+        ] for a in sorted(apps, key=lambda a: a["metadata"]["name"])]
+
+        return f"""<!doctype html>
+    <html><head><meta charset="utf-8">
+    <meta http-equiv="refresh" content="30">
+    <title>homelab cluster</title>
+    <style>
+      :root {{ color-scheme: dark; }}
+      body {{ font: 14px/1.45 ui-monospace, monospace; margin: 0; padding: 24px;
+             background: #101418; color: #d8dee6; }}
+      h1 {{ font-size: 18px; margin: 0 0 4px; }}
+      h2 {{ font-size: 14px; margin: 28px 0 8px; color: #8fb3d9; text-transform: uppercase;
+            letter-spacing: .08em; }}
+      .muted {{ color: #6b7887; }}
+      .summary {{ display: flex; gap: 16px; margin-top: 14px; }}
+      .card {{ background: #18202a; border: 1px solid #26313d; border-radius: 8px;
+               padding: 10px 16px; min-width: 150px; }}
+      .card b {{ display: block; font-size: 22px; }}
+      table {{ border-collapse: collapse; width: 100%; }}
+      th, td {{ text-align: left; padding: 5px 12px 5px 0; white-space: nowrap; }}
+      th {{ color: #6b7887; font-weight: normal; border-bottom: 1px solid #26313d; }}
+      tr:hover td {{ background: #161d26; }}
+      .ok {{ color: #59c98a; }}
+      .warn {{ color: #e0a44a; }}
+    </style></head><body>
+    <h1>homelab cluster</h1>
+    <div class="muted">read-only snapshot, refreshes every 30s</div>
+    <div class="summary">
+      <div class="card"><b>{nodes_ready}/{len(nodes)}</b>nodes ready</div>
+      <div class="card"><b>{pods_running}/{len(pods)}</b>pods running</div>
+      <div class="card"><b>{apps_healthy}/{len(apps)}</b>argocd apps healthy</div>
+    </div>
+    <h2>Nodes</h2>
+    {_table(["name", "ready", "roles", "kubelet", "age"], node_rows)}
+    <h2>ArgoCD applications</h2>
+    {_table(["name", "sync", "health", "revision"], app_rows)}
+    <h2>Pods</h2>
+    {_table(["namespace", "name", "ready", "state", "restarts", "age", "node"], pod_rows)}
+    </body></html>"""
+
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_GET(self):
+            if self.path not in ("/", "/index.html"):
+                self.send_error(404)
+                return
+            try:
+                body, status = render(*_collect()), 200
+            except Exception as exc:
+                # surfaces API/RBAC problems directly in the page
+                body = f"<h1>cluster API error</h1><pre>{html.escape(str(exc))}</pre>"
+                status = 500
+            data = body.encode()
+            self.send_response(status)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header("Content-Length", str(len(data)))
+            self.end_headers()
+            self.wfile.write(data)
+
+
+    def _selftest():
+        now = datetime.now(timezone.utc)
+        ts = lambda secs: (now - timedelta(seconds=secs)).isoformat().replace("+00:00", "Z")
+        assert _age(None) == "-"
+        assert _age(ts(45)) == "45s"
+        assert _age(ts(120)) == "2m"
+        assert _age(ts(3 * 3600 + 5)) == "3h"
+        assert _age(ts(2 * 86400)) == "2d"
+        node = {"metadata": {"labels": {"node-role.kubernetes.io/control-plane": "true"}},
+                "status": {"conditions": [{"type": "Ready", "status": "True"}]}}
+        assert _node_ready(node) and _node_roles(node) == "control-plane"
+        pod = {"spec": {"containers": [{}, {}]},
+               "status": {"phase": "Running", "containerStatuses": [
+                   {"ready": True, "restartCount": 1},
+                   {"ready": False, "restartCount": 2}]}}
+        assert _pod_ready(pod) == "1/2" and _pod_restarts(pod) == 3
+        assert _pod_state({"status": {"phase": "Pending"}}) == "Pending"
+        print("selftest ok")
+
+
+    if sys.argv[1:] == ["--selftest"]:
+        _selftest()
+    else:
+        ThreadingHTTPServer(("0.0.0.0", 8080), Handler).serve_forever()
