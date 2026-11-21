@@ -3,8 +3,8 @@
 # floci is a drop-in LocalStack replacement listening on :4566.
 #
 #   run:    terraform init && terraform apply
-#   verify: aws --endpoint-url http://localhost:4566 s3 ls
-#           aws --endpoint-url http://localhost:4566 dynamodb list-tables
+#   verify: aws --endpoint-url http://floci.homelab.local s3 ls
+#           aws --endpoint-url http://floci.homelab.local dynamodb list-tables
 #
 # Credentials can be any non-empty values with floci (no real AWS account).
 ###############################################################################
@@ -32,8 +32,8 @@ provider "aws" {
   s3_use_path_style           = true
 
   endpoints {
-    s3       = "http://localhost:4566"
-    dynamodb = "http://localhost:4566"
+    s3       = "http://floci.homelab.local"
+    dynamodb = "http://floci.homelab.local"
   }
 }
 

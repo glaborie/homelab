@@ -64,11 +64,11 @@ resource "kubernetes_secret" "gitea_repo" {
     }
   }
 
-  string_data = {
-    type     = "git"
-    url      = local.repo_url
-    username = var.gitea_admin_username
-    password = var.gitea_admin_password
+  data = {
+    type     = base64encode("git")
+    url      = base64encode(local.repo_url)
+    username = base64encode(var.gitea_admin_username)
+    password = base64encode(var.gitea_admin_password)
   }
 }
 

@@ -172,6 +172,25 @@ ensure_hosts() {
 }
 
 # ----------------------------------------------------------------------------
+# Helm repositories
+# ----------------------------------------------------------------------------
+# terraform-provider-helm resolves EVERY dependency locked in a chart's
+# Chart.lock, even subcharts we disable in values (gitea -> bitnami
+# postgresql/redis/memcached, argo-cd -> dandydeveloper redis-ha). It does
+# NOT register those repos itself — they must exist in helm's local cache
+# before `terraform apply`, or every helm_release fails with
+# "no cached repo found".
+prepare_helm_repos() {
+  log "caching helm repository indexes"
+  helm repo add gitea https://dl.gitea.com/charts/ --force-update >/dev/null
+  helm repo add argo https://argoproj.github.io/argo-helm --force-update >/dev/null
+  helm repo add bitnami https://charts.bitnami.com/bitnami --force-update >/dev/null
+  helm repo add dandydeveloper https://dandydeveloper.github.io/charts/ --force-update >/dev/null
+  helm repo update >/dev/null
+  log "helm repos ready (gitea, argo, bitnami, dandydeveloper)"
+}
+
+# ----------------------------------------------------------------------------
 # Terraform
 # ----------------------------------------------------------------------------
 tf_apply_root() {
@@ -303,6 +322,7 @@ main() {
   ensure_cluster
   ensure_credentials
   ensure_hosts
+  prepare_helm_repos
   tf_apply_root cluster-services     # root 1: Gitea + ArgoCD + ingresses
   seed_gitops_repo                   # create repo + push the seed
   tf_apply_root argocd-bootstrap     # root 2: repo connection + root app
