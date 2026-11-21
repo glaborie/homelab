@@ -103,6 +103,7 @@ data:
 
 
     def render(nodes, pods, apps):
+        pods = [p for p in pods if p["status"].get("phase") != "Succeeded"]
         nodes_ready = sum(1 for n in nodes if _node_ready(n))
         pods_running = sum(1 for p in pods if p["status"].get("phase") == "Running")
         apps_healthy = sum(
