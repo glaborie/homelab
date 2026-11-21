@@ -29,6 +29,18 @@ spec:
       containers:
         - name: floci
           image: floci/floci:latest
+          env:
+            # URLs floci returns (S3 website links, Lambda function URLs)
+            # must be reachable from the user's browser, not from the pod.
+            - name: FLOCI_BASE_URL
+              value: http://floci.homelab.local
+            # The console sidecar is a Docker container OUTSIDE k3s and
+            # cannot reach pod IPs (its default endpoint breaks). It CAN
+            # reach the host-published ingress: host.docker.internal
+            # resolves to the host, port 80 -> traefik -> floci via the
+            # host.docker.internal rule in ingress.yaml.
+            - name: FLOCI_SERVICES_UI_ENDPOINT
+              value: http://host.docker.internal
           ports:
             - name: http
               containerPort: 4566

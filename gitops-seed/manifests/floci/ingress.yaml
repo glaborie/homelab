@@ -19,3 +19,16 @@ spec:
                 name: floci
                 port:
                   number: 4566
+    # Route for the console sidecar, a Docker container outside k3s that
+    # polls floci via FLOCI_SERVICES_UI_ENDPOINT=http://host.docker.internal
+    # (host port 80 -> this rule). See deployment.yaml.
+    - host: host.docker.internal
+      http:
+        paths:
+          - path: /
+            pathType: Prefix
+            backend:
+              service:
+                name: floci
+                port:
+                  number: 4566
