@@ -64,14 +64,15 @@ resource "kubernetes_secret" "gitea_repo" {
     }
   }
 
-  # NOTE: the kubernetes_secret resource has no string_data argument
-  # (that's the k8s API field, stringData). Use data with base64encode —
-  # the values must arrive pre-encoded, exactly like kubectl's Secret.data.
+  # NOTE: the kubernetes provider has no string_data argument, and its
+  # data values must be PLAINTEXT — the provider base64-encodes them
+  # itself. Pre-encoding here double-encodes the secret and ArgoCD
+  # fails against Gitea with "authentication required".
   data = {
-    type     = base64encode("git")
-    url      = base64encode(local.repo_url)
-    username = base64encode(var.gitea_admin_username)
-    password = base64encode(var.gitea_admin_password)
+    type     = "git"
+    url      = local.repo_url
+    username = var.gitea_admin_username
+    password = var.gitea_admin_password
   }
 }
 
