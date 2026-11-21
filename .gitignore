@@ -1,2 +1,12 @@
+# secrets — never commit
 .env
+.homelab.env
+
+# terraform runtime artifacts (state stores the gitea password in plaintext)
+.terraform/
+*.tfstate
+*.tfstate.backup
+
+# local notes
 README
+.homelab.env
