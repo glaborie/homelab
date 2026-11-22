@@ -153,10 +153,19 @@ provider "helm" {
 # account (no GitHub, no PATs, works offline). Data on a local-path PVC:
 # survives  k3d cluster stop/start, lost on  k3d cluster delete.
 # ---------------------------------------------------------------------------
+# owned here (not by the chart's create_namespace) because gitea-ca-bundle
+# must exist before the release, and both need the namespace: chart-created
+# namespaces would be a dependency cycle.
+resource "kubernetes_namespace" "gitea" {
+  metadata {
+    name = "gitea"
+  }
+}
+
 resource "helm_release" "gitea" {
   name             = "gitea"
   namespace        = "gitea"
-  create_namespace = true
+  create_namespace = false
   repository       = "https://dl.gitea.com/charts/"
   chart            = "gitea"
   # pinned to the deployed version — floating chart versions silently
@@ -331,6 +340,10 @@ resource "kubernetes_manifest" "gitea_ca_bundle" {
       "ca-certificates.crt" = local.root_ca_pem
     }
   }
+
+  # the namespace exists before the ConfigMap; the gitea release then
+  # mounts it (release -> configmap -> namespace, no cycle)
+  depends_on = [kubernetes_namespace.gitea]
 }
 
 # k3s coredns ships an `import /etc/coredns/custom/*.override` hook: this
@@ -391,6 +404,9 @@ resource "kubernetes_manifest" "dex_traefik_ingress_policy" {
       policyTypes = ["Ingress"]
     }
   }
+
+  # argocd namespace comes from the argocd release (create_namespace)
+  depends_on = [helm_release.argocd]
 }
 
 resource "kubernetes_manifest" "dex_ingress" {

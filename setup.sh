@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # ============================================================================
 # Home lab on WSL2 + Docker Desktop
-#   k3d (3 servers + 2 agents, embedded etcd = HA control plane)
+#   k3d (1 server + 2 agents, sqlite; survives host reboots)
 #   + Terraform (bootstrap only) + ArgoCD + GitOps
 #   with an in-cluster Gitea (self-contained Git source of truth)
 #   and the floci AWS emulator deployed as plain GitOps-managed manifests.
@@ -126,15 +126,15 @@ ensure_cluster() {
   if k3d cluster list 2>/dev/null | awk 'NR>1{print $1}' | grep -qx "$CLUSTER_NAME"; then
     log "cluster '$CLUSTER_NAME' already exists — reusing it"
   else
-    log "creating k3d cluster: 3 servers (embedded etcd) + 2 agents — first run pulls images"
+    log "creating k3d cluster: 1 server + 2 agents — first run pulls images"
     k3d cluster create --config "$SCRIPT_DIR/k3d-config.yaml"
   fi
   kubectl config use-context "$K3D_CONTEXT" >/dev/null
 
-  log "waiting for all 5 nodes to register and become Ready"
+  log "waiting for all 3 nodes to register and become Ready"
   local i
   for i in $(seq 1 30); do
-    [ "$(kubectl get nodes -o name 2>/dev/null | wc -l)" -ge 5 ] && break
+    [ "$(kubectl get nodes -o name 2>/dev/null | wc -l)" -ge 3 ] && break
     sleep 2
   done
   kubectl wait --for=condition=Ready node --all --timeout=600s >/dev/null
@@ -339,7 +339,7 @@ print_summary() {
   cat <<EOF
 
 ----------------------------------------------------------------------
- Home lab is up!   (cluster: $CLUSTER_NAME — 3 servers + 2 agents)
+ Home lab is up!   (cluster: $CLUSTER_NAME — 1 server + 2 agents)
 
    ArgoCD UI    http://argocd.homelab.local
                   user: admin   password: $argopass
@@ -389,8 +389,11 @@ main() {
   seed_gitops_repo                   # create repo + push the seed
   tf_apply_root argocd-bootstrap     # root 2: repo connection + root app
   wait_for_gitops
-  ensure_sso_gitea
+  # TLS first: Gitea's OIDC discovery goes through the dex ingress, and
+  # without the mkcert secret traefik answers with its default
+  # *.traefik.default cert -> registration fails the SAN check
   ensure_tls_secrets
+  ensure_sso_gitea
   print_summary
 }
 

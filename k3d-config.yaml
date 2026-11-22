@@ -1,8 +1,11 @@
 # k3d cluster definition
-#   3 servers = HA control plane. k3d passes --cluster-init to the first
-#               server automatically whenever servers > 1, giving embedded
-#               etcd with a quorum of 2 — no extra config needed.
-#               (clusterInit is a CLI-only flag, NOT a valid key here.)
+#   1 server  = single control plane on sqlite (kine), NOT embedded etcd.
+#               With 3 servers k3d bootstraps etcd with the containers'
+#               Docker IPs; an unexpected host reboot restarts the
+#               containers with new IPs, etcd loses quorum and the whole
+#               cluster is unusable (data only recoverable via
+#               --cluster-reset). One server has no membership to corrupt,
+#               so reboots just restart it in place with its data.
 #   2 agents  = workload nodes
 # Docs: https://k3d.io/v5.x/usage/configfile/ and .../usage/multiserver/
 ---
@@ -10,7 +13,7 @@ apiVersion: k3d.io/v1alpha5
 kind: Simple
 metadata:
   name: homelab
-servers: 3
+servers: 1
 agents: 2
 ports:
   # Config-file dialect: the filter is a SEPARATE nodeFilters key.

@@ -2,13 +2,13 @@
 
 A fully self-contained home lab that runs on one machine (WSL2 + Docker
 Desktop) and needs no external accounts — no GitHub, no AWS, no cloud. It
-stands up a highly available Kubernetes cluster, bootstraps a GitOps
+stands up a Kubernetes cluster that survives host reboots, bootstraps a GitOps
 pipeline with an **in-cluster Gitea** as the Git source of truth, and runs
 **floci** (a drop-in LocalStack replacement) so you can practice
 "Terraform against AWS" entirely offline.
 
 ```
-k3d cluster (3 servers + 2 agents)
+k3d cluster (1 server + 2 agents)
  └─ Terraform installs:      Gitea (Git) + ArgoCD (GitOps engine)
      └─ gitops-seed/ pushed into Gitea as repo "homelab"
          └─ ArgoCD root app (app-of-apps) watches apps/
@@ -30,6 +30,13 @@ no `kubectl apply`. Terraform is bootstrap-only, by design.
 First run takes ~5–10 minutes (image pulls) and ~8 GB of RAM. Requires
 Docker Desktop running and ports 80/443 free on the host.
 
+Why one server: k3d with several servers bootstraps embedded etcd with the
+containers' Docker IPs. A host reboot can reassign those IPs, etcd loses
+quorum and the whole control plane is dead (recoverable only via
+`--cluster-reset`). A single server uses sqlite and has no membership to
+corrupt, so a reboot just restarts it in place with its data. In-cluster
+data still lives in the k3d containers — `./setup.sh --destroy` wipes it.
+
 When it finishes, everything is reachable on `*.homelab.local` hostnames
 (setup.sh adds them to `/etc/hosts`; for a Windows browser add the same
 line to `C:\Windows\System32\drivers\etc\hosts`):
@@ -45,7 +52,7 @@ line to `C:\Windows\System32\drivers\etc\hosts`):
 
 ```
 setup.sh                     Orchestrator: cluster → terraform → seed → converge
-k3d-config.yaml               k3d cluster: 3 servers (embedded etcd = HA) + 2
+k3d-config.yaml               k3d cluster: 1 server (sqlite) + 2
                              agents; host 80/443 → traefik LB; docker.sock → agent-0
 .homelab.env                  Gitea admin password (generated once, chmod 600)
 gitops-seed/                  What gets pushed into Gitea — the live config
@@ -67,7 +74,7 @@ root 1 has installed ArgoCD. `setup.sh` always applies them in order.
 
 1. **Preflight** — checks Docker + CLIs are present (warns if 80/443/4566 busy).
 2. **Cluster** — `k3d cluster create` from `k3d-config.yaml` unless it
-   already exists, then waits for all 5 nodes Ready.
+   already exists, then waits for all 3 nodes Ready.
 3. **Credentials** — generates the Gitea admin password once into
    `.homelab.env` (reused on re-runs).
 4. **Hosts** — appends the four `*.homelab.local` hostnames as
