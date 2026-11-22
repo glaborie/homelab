@@ -33,16 +33,22 @@ data:
 
 
     def _collect():
-        if _cache["data"] and time.time() - _cache["at"] < CACHE_TTL:
+        if _cache["data"] is not None and time.time() - _cache["at"] < CACHE_TTL:
             return _cache["data"]
-        nodes = _api("/api/v1/nodes")["items"]
-        pods = _api("/api/v1/pods")["items"]
         try:
-            apps = _api("/apis/argoproj.io/v1alpha1/applications")["items"]
-        except Exception:  # ArgoCD CRD missing: show the rest anyway
-            apps = []
-        _cache.update(at=time.time(), data=(nodes, pods, apps))
-        return nodes, pods, apps
+            nodes = _api("/api/v1/nodes")["items"]
+            pods = _api("/api/v1/pods")["items"]
+            try:
+                apps = _api("/apis/argoproj.io/v1alpha1/applications")["items"]
+            except Exception:  # ArgoCD CRD missing: show the rest anyway
+                apps = []
+            _cache.update(at=time.time(), data=(nodes, pods, apps))
+        except Exception:
+            # API busy/unreachable: serve the last good snapshot rather than
+            # failing the request (keeps the readiness probe green under load)
+            if _cache["data"] is None:
+                raise
+        return _cache["data"]
 
 
     def _age(ts):
@@ -211,6 +217,27 @@ data:
                    {"ready": False, "restartCount": 2}]}}
         assert _pod_ready(pod) == "1/2" and _pod_restarts(pod) == 3
         assert _pod_state({"status": {"phase": "Pending"}}) == "Pending"
+        # stale-cache fallback: once a snapshot exists, a failing API must
+        # still be served instead of raising (and failing the probe)
+        global _api
+        real_api = _api
+        calls = {"n": 0}
+
+        def fake_api(path):
+            calls["n"] += 1
+            if calls["n"] <= 3:
+                return {"items": []}
+            raise RuntimeError("api down")
+
+        _api = fake_api
+        _cache.update(at=0.0, data=None)
+        try:
+            assert _collect() == ([], [], [])
+            _cache["at"] = 0.0
+            assert _collect() == ([], [], [])
+            assert calls["n"] == 4  # 3 good calls, 1 failed refresh
+        finally:
+            _api = real_api
         print("selftest ok")
 
 
