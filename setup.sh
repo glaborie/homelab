@@ -92,6 +92,17 @@ install_tools() {
     unzip -oq "$tmp/tf.zip" -d "$HOME/.local/bin"
     rm -rf "$tmp"
   fi
+  if ! command -v kube-burner >/dev/null 2>&1; then
+    log "installing kube-burner (2.8.7 — used by stress/)"
+    local kb_arch="x86_64" tmp
+    [ "$arch" = "arm64" ] && kb_arch="arm64"
+    tmp="$(mktemp -d)"
+    curl -fsSLo "$tmp/kb.tgz" \
+      "https://github.com/kube-burner/kube-burner/releases/download/v2.8.7/kube-burner-V2.8.7-linux-${kb_arch}.tar.gz"
+    tar -xzf "$tmp/kb.tgz" -C "$tmp"
+    install -m 755 "$tmp/kube-burner" "$HOME/.local/bin/"
+    rm -rf "$tmp"
+  fi
 }
 
 preflight() {
