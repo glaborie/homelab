@@ -9,7 +9,11 @@
 # Usage:
 #   ./setup.sh                  create/refresh everything (idempotent)
 #   ./setup.sh --install-tools  also install missing CLI tools first
-#   ./setup.sh --destroy        terraform destroy + delete the k3d cluster
+#   ./setup.sh --destroy        back up floci S3, terraform destroy + delete the cluster
+#
+# floci S3 buckets are copied to ~/.local/share/homelab-floci-backup before a
+# teardown and synced back after the next setup run; the floci console sidecar
+# container is removed on teardown and re-created on demand afterwards.
 #
 # First run takes ~5-10 minutes (image pulls) and about 8 GB of your 24 GB.
 #
@@ -28,6 +32,11 @@ REPO_NAME="homelab"
 K3D_CONTEXT="k3d-${CLUSTER_NAME}"
 ENV_FILE="${SCRIPT_DIR}/.homelab.env"
 HOSTS_LINE="127.0.0.1 gitea.homelab.local argocd.homelab.local demo.homelab.local floci.homelab.local dex.homelab.local"
+FLOCI_ENDPOINT="http://floci.homelab.local"
+# floci's S3 buckets are the only stateful data in the lab; keep their copy on
+# the host (not in the repo: it is data, not config) so --destroy + setup
+# survives a teardown.
+FLOCI_BACKUP_DIR="${FLOCI_BACKUP_DIR:-$HOME/.local/share/homelab-floci-backup}"
 
 log()  { printf '\033[1;34m[homelab]\033[0m %s\n' "$*"; }
 warn() { printf '\033[1;33m[warn]\033[0m %s\n' "$*"; }
@@ -306,6 +315,75 @@ ensure_tls_secrets() {
   done
 }
 
+# ----------------------------------------------------------------------------
+# floci: S3 backup/restore + console lifecycle
+# The console is a sibling Docker container that floci creates on demand and
+# that outlives the cluster (it keeps host port 4500), so it is explicitly
+# removed on teardown and re-warmed after a rebuild.
+# ----------------------------------------------------------------------------
+floci_aws() {
+  # floci accepts any non-empty credentials; avoid depending on an aws profile
+  AWS_ACCESS_KEY_ID=test AWS_SECRET_ACCESS_KEY=test AWS_DEFAULT_REGION=us-east-1 \
+    aws --endpoint-url "$FLOCI_ENDPOINT" "$@"
+}
+
+floci_backup_s3() {
+  command -v aws >/dev/null 2>&1 || { warn "aws CLI missing — skipping floci S3 backup"; return 0; }
+  curl -sf -o /dev/null --max-time 5 "$FLOCI_ENDPOINT/" \
+    || { warn "floci unreachable — skipping S3 backup"; return 0; }
+  local buckets bucket
+  buckets="$(floci_aws s3api list-buckets --query 'Buckets[].Name' --output text 2>/dev/null || true)"
+  if [ -z "$buckets" ]; then
+    log "floci has no buckets to back up"
+    return 0
+  fi
+  mkdir -p "$FLOCI_BACKUP_DIR"
+  chmod 700 "$FLOCI_BACKUP_DIR"
+  for bucket in $buckets; do
+    log "backing up floci bucket: $bucket"
+    floci_aws s3 sync "s3://$bucket" "$FLOCI_BACKUP_DIR/$bucket" --only-show-errors \
+      || warn "backup of bucket $bucket failed"
+  done
+}
+
+floci_stop_ui() {
+  command -v docker >/dev/null 2>&1 || return 0
+  if docker ps -a --format '{{.Names}}' | grep -qx "floci-aws-ui"; then
+    log "removing the floci console container (it would hold host port 4500)"
+    docker rm -f floci-aws-ui >/dev/null 2>&1 || warn "could not remove floci-aws-ui"
+  fi
+}
+
+floci_restore_s3() {
+  command -v aws >/dev/null 2>&1 || { warn "aws CLI missing — skipping floci S3 restore"; return 0; }
+  [ -d "$FLOCI_BACKUP_DIR" ] || return 0
+  local buckets bucket i
+  buckets="$(find "$FLOCI_BACKUP_DIR" -mindepth 1 -maxdepth 1 -type d -printf '%f\n' 2>/dev/null || true)"
+  [ -z "$buckets" ] && return 0
+  log "waiting for floci to answer on $FLOCI_ENDPOINT"
+  for i in $(seq 1 30); do
+    curl -sf -o /dev/null --max-time 3 "$FLOCI_ENDPOINT/" && break
+    if [ "$i" = 30 ]; then
+      warn "floci unreachable — skipping S3 restore"
+      return 0
+    fi
+    sleep 2
+  done
+  for bucket in $buckets; do
+    log "restoring floci bucket: $bucket"
+    floci_aws s3 mb "s3://$bucket" >/dev/null 2>&1 || true
+    floci_aws s3 sync "$FLOCI_BACKUP_DIR/$bucket" "s3://$bucket" --only-show-errors \
+      || warn "restore of bucket $bucket failed"
+  done
+}
+
+floci_start_ui() {
+  # floci spawns the console sidecar on the first request to /_floci/ui
+  log "warming the floci console"
+  curl -s -o /dev/null -L --max-time 60 "$FLOCI_ENDPOINT/_floci/ui" \
+    || warn "floci console not responding yet — open it once floci is ready"
+}
+
 wait_for_gitops() {
   log "waiting for the ArgoCD root app to sync floci + demo (GitOps converge)"
   local i h s
@@ -384,6 +462,9 @@ EOF
 main() {
   if [ "$ACTION" = "destroy" ]; then
     preflight terraform kubectl k3d
+    # floci data and its sibling console container live outside the cluster
+    floci_backup_s3
+    floci_stop_ui
     tf_destroy_root argocd-bootstrap || warn "argocd-bootstrap destroy failed — continuing"
     tf_destroy_root cluster-services  || warn "cluster-services destroy failed — continuing"
     k3d cluster delete "$CLUSTER_NAME" || warn "k3d cluster delete failed — is it running?"
@@ -400,6 +481,8 @@ main() {
   seed_gitops_repo                   # create repo + push the seed
   tf_apply_root argocd-bootstrap     # root 2: repo connection + root app
   wait_for_gitops
+  floci_restore_s3
+  floci_start_ui
   # TLS first: Gitea's OIDC discovery goes through the dex ingress, and
   # without the mkcert secret traefik answers with its default
   # *.traefik.default cert -> registration fails the SAN check

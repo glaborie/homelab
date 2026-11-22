@@ -24,7 +24,7 @@ no `kubectl apply`. Terraform is bootstrap-only, by design.
 ```bash
 ./setup.sh                   # create/refresh everything (idempotent)
 ./setup.sh --install-tools  # also install k3d/kubectl/helm/terraform first
-./setup.sh --destroy        # terraform destroy + delete the k3d cluster
+./setup.sh --destroy        # back up floci S3, terraform destroy, delete cluster
 ```
 
 First run takes ~5–10 minutes (image pulls) and ~8 GB of RAM. Requires
@@ -36,6 +36,10 @@ quorum and the whole control plane is dead (recoverable only via
 `--cluster-reset`). A single server uses sqlite and has no membership to
 corrupt, so a reboot just restarts it in place with its data. In-cluster
 data still lives in the k3d containers — `./setup.sh --destroy` wipes it.
+The exception is floci S3: teardown copies the buckets to
+`~/.local/share/homelab-floci-backup` and the next run syncs them back
+(the floci console sidecar container is removed on teardown and re-created
+on demand). `FLOCI_BACKUP_DIR` overrides the backup location.
 
 When it finishes, everything is reachable on `*.homelab.local` hostnames
 (setup.sh adds them to `/etc/hosts`; for a Windows browser add the same
@@ -82,16 +86,19 @@ root 1 has installed ArgoCD. `setup.sh` always applies them in order.
 5. **Helm repos** — adds gitea/argo/bitnami/dandydeveloper indexes. The
    helm provider resolves *every* chart in `Chart.lock`, including
    subcharts disabled in values, so all four must be cached first.
-6. **`terraform/cluster-services`** — installs Gitea (sqlite, no postgres/
-   redis/memcached subcharts, data on a 5Gi local-path PVC) and ArgoCD
+6. **`terraform/cluster-services`** — installs Gitea (chart-default
+   postgresql-ha + valkey subcharts, data on local-path PVCs) and ArgoCD
    (insecure server, plain HTTP behind traefik), plus Gitea's ingress.
 7. **Seed** — creates the private repo `homelab` in Gitea via the API,
    then force-pushes `gitops-seed/` as branch `main`.
 8. **`terraform/argocd-bootstrap`** — registers the Gitea repo with
    ArgoCD (labeled secret), adds ArgoCD's ingress, and creates the root
    `Application` that watches `apps/`.
-9. **Wait for converge** — polls until the root app reports
-   Healthy/Synced, then prints URLs, passwords and next steps.
+9. **Wait for converge** — polls until the root app reports Healthy/Synced.
+10. **floci data** — syncs the S3 backup back into floci (if
+    `~/.local/share/homelab-floci-backup` exists) and re-warms the console.
+11. **SSO + summary** — publishes the TLS secrets, registers Dex in Gitea,
+    then prints URLs, passwords and next steps.
 
 Steady state: the root app syncs `apps/` → child Applications → each
 child syncs its `manifests/` folder with `prune` + `selfHeal`. To change
@@ -195,7 +202,8 @@ floci and the demo app remain unauthenticated (localhost-only tools).
 k3d cluster stop homelab    # stop for the night (keeps all state)
 k3d cluster start homelab   # resume next day
 ./setup.sh                  # safe to re-run any time (idempotent)
-./setup.sh --destroy       # full teardown (leaves /etc/hosts entries)
+./setup.sh --destroy       # teardown (backs up floci S3, leaves /etc/hosts)
+./setup.sh                 # ...and this rebuilds + restores that backup
 ```
 
 ## Caveats and sharp edges
