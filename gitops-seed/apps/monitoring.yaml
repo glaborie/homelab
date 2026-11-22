@@ -1,0 +1,109 @@
+# ArgoCD Application: kube-prometheus-stack (Prometheus, Alertmanager, Grafana).
+# Chart is pinned; values below were verified against 93.7.0 (chart 93 dropped
+# some kubeadm scrape targets and changed Grafana's persistence keys).
+# The monitoring namespace, grafana-admin and homelab-tls secrets are created
+# by setup.sh before the first sync (Grafana cannot start without them).
+apiVersion: argoproj.io/v1alpha1
+kind: Application
+metadata:
+  name: monitoring
+  namespace: argocd
+spec:
+  project: default
+  source:
+    repoURL: https://prometheus-community.github.io/helm-charts
+    chart: kube-prometheus-stack
+    targetRevision: 93.7.0
+    helm:
+      releaseName: monitoring
+      valuesObject:
+        # --- Grafana ---------------------------------------------------
+        grafana:
+          admin:
+            existingSecret: grafana-admin
+            userKey: admin-user
+            passwordKey: admin-password
+          ingress:
+            enabled: true
+            ingressClassName: traefik
+            hosts:
+              - grafana.homelab.local
+            tls:
+              - secretName: homelab-tls
+                hosts:
+                  - grafana.homelab.local
+          persistence:
+            enabled: true
+            storageClassName: local-path
+            size: 1Gi
+          resources:
+            requests:
+              cpu: 100m
+              memory: 128Mi
+
+        # --- Prometheus ------------------------------------------------
+        # k3s runs no kube-scheduler/kube-controller-manager/kube-proxy
+        # endpoints and has no etcd (sqlite), so those default scrape jobs
+        # would produce permanent TargetDown alerts.
+        kubeScheduler:
+          enabled: false
+        kubeControllerManager:
+          enabled: false
+        kubeProxy:
+          enabled: false
+        kubeEtcd:
+          enabled: false
+
+        prometheus:
+          prometheusSpec:
+            retention: 7d
+            retentionSize: 4GB
+            storageSpec:
+              volumeClaimTemplate:
+                spec:
+                  storageClassName: local-path
+                  accessModes:
+                    - ReadWriteOnce
+                  resources:
+                    requests:
+                      storage: 5Gi
+            resources:
+              requests:
+                cpu: 200m
+                memory: 512Mi
+            # select every ServiceMonitor, not just ones labelled with this release
+            serviceMonitorSelectorNilUsesHelmValues: false
+
+        # --- Alertmanager ----------------------------------------------
+        # Keep the chart's default routes (Watchdog/InfoInhibitor -> null)
+        # and inhibit rules; only point the default receiver at the sink.
+        alertmanager:
+          alertmanagerSpec:
+            replicas: 1
+            resources:
+              requests:
+                cpu: 50m
+                memory: 64Mi
+          config:
+            route:
+              receiver: alert-sink
+              group_by:
+                - alertname
+                - namespace
+            receivers:
+              - name: "null"
+              - name: alert-sink
+                webhook_configs:
+                  - url: http://alert-sink.monitoring.svc:80/alerts
+                    send_resolved: true
+  destination:
+    server: https://kubernetes.default.svc
+    namespace: monitoring
+  syncPolicy:
+    automated:
+      prune: true
+      selfHeal: true
+    syncOptions:
+      - CreateNamespace=true
+      # the monitoring CRDs are too large for client-side apply
+      - ServerSideApply=true

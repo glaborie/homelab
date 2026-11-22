@@ -50,6 +50,7 @@ line to `C:\Windows\System32\drivers\etc\hosts`):
 | http://argocd.homelab.local | ArgoCD UI | `admin` / `kubectl -n argocd get secret argocd-initial-admin-secret -o jsonpath='{.data.password}' \| base64 -d` |
 | http://gitea.homelab.local | Gitea (GitOps source of truth) | `gitea-admin` / `.homelab.env` |
 | https://demo.homelab.local | cluster status page (nodes, pods, ArgoCD apps; read-only) | — |
+| https://grafana.homelab.local | Grafana (Prometheus metrics, default dashboards) | `admin` / `.homelab.env` (`GRAFANA_PASS`) |
 | http://floci.homelab.local | AWS emulator | any non-empty AWS key |
 
 ## Repository layout
@@ -58,11 +59,12 @@ line to `C:\Windows\System32\drivers\etc\hosts`):
 setup.sh                     Orchestrator: cluster → terraform → seed → converge
 k3d-config.yaml               k3d cluster: 1 server (sqlite) + 2
                              agents; host 80/443 → traefik LB; docker.sock → agent-0
-.homelab.env                  Gitea admin password (generated once, chmod 600)
+.homelab.env                  Gitea/Dex/Grafana credentials (generated once, chmod 600)
 gitops-seed/                  What gets pushed into Gitea — the live config
-  apps/                       ArgoCD Applications (floci, demo) watched by root app
+  apps/                       ArgoCD Applications (floci, demo, monitoring, alert-sink)
   manifests/floci/           floci: Deployment + ClusterIP Service + Ingress
   manifests/demo/            read-only status page: Namespace/RBAC/ConfigMap/Deployment/Service/Ingress
+  manifests/alert-sink/      Alertmanager webhook receiver: ConfigMap/Deployment/Service
 terraform/
   cluster-services/          Root 1: helm-release Gitea + ArgoCD, Gitea ingress
   argocd-bootstrap/           Root 2: ArgoCD repo secret + ingress + root Application
@@ -79,25 +81,29 @@ root 1 has installed ArgoCD. `setup.sh` always applies them in order.
 1. **Preflight** — checks Docker + CLIs are present (warns if 80/443/4566 busy).
 2. **Cluster** — `k3d cluster create` from `k3d-config.yaml` unless it
    already exists, then waits for all 3 nodes Ready.
-3. **Credentials** — generates the Gitea admin password once into
-   `.homelab.env` (reused on re-runs).
-4. **Hosts** — appends the four `*.homelab.local` hostnames as
-   `127.0.0.1` entries to `/etc/hosts` (needs sudo once).
+3. **Credentials** — generates the Gitea admin password, Dex/SSO secrets
+   and the Grafana admin password once into `.homelab.env` (reused on re-runs).
+4. **Hosts** — appends the `*.homelab.local` hostnames as `127.0.0.1`
+   entries to `/etc/hosts` (needs sudo once).
 5. **Helm repos** — adds gitea/argo/bitnami/dandydeveloper indexes. The
    helm provider resolves *every* chart in `Chart.lock`, including
    subcharts disabled in values, so all four must be cached first.
 6. **`terraform/cluster-services`** — installs Gitea (chart-default
    postgresql-ha + valkey subcharts, data on local-path PVCs) and ArgoCD
    (insecure server, plain HTTP behind traefik), plus Gitea's ingress.
-7. **Seed** — creates the private repo `homelab` in Gitea via the API,
+7. **Monitoring secrets** — creates the `monitoring` namespace plus
+   `grafana-admin` and `homelab-tls` secrets *before* ArgoCD syncs, so
+   Grafana can start on its first sync (otherwise convergence deadlocks).
+8. **Seed** — creates the private repo `homelab` in Gitea via the API,
    then force-pushes `gitops-seed/` as branch `main`.
-8. **`terraform/argocd-bootstrap`** — registers the Gitea repo with
+9. **`terraform/argocd-bootstrap`** — registers the Gitea repo with
    ArgoCD (labeled secret), adds ArgoCD's ingress, and creates the root
    `Application` that watches `apps/`.
-9. **Wait for converge** — polls until the root app reports Healthy/Synced.
-10. **floci data** — syncs the S3 backup back into floci (if
+10. **Wait for converge** — refreshes the root app, then polls until it
+    reports Healthy/Synced.
+11. **floci data** — syncs the S3 backup back into floci (if
     `~/.local/share/homelab-floci-backup` exists) and re-warms the console.
-11. **SSO + summary** — publishes the TLS secrets, registers Dex in Gitea,
+12. **SSO + summary** — publishes the TLS secrets, registers Dex in Gitea,
     then prints URLs, passwords and next steps.
 
 Steady state: the root app syncs `apps/` → child Applications → each
@@ -169,6 +175,44 @@ files are missing it just warns and https falls back to traefik's
 self-signed default. Certs expire after ~27 months — regenerate with the
 same `mkcert` command and re-run `./setup.sh`. Firefox keeps its own trust
 store: import the CA there (`about:certificates`) or accept per-site.
+
+## Monitoring (Prometheus + Alertmanager + Grafana)
+
+`kube-prometheus-stack` is deployed as a GitOps Application (chart pinned in
+`gitops-seed/apps/monitoring.yaml`): Prometheus (7-day / 4 GB cap, 5 Gi PVC),
+Alertmanager (1 replica), Grafana (1 Gi PVC), plus the chart's node-exporter
+DaemonSet, kube-state-metrics, default rules and dashboards. The kubeadm-style
+scrape jobs for kube-scheduler/kube-controller-manager/kube-proxy/etcd are
+disabled: k3s exposes none of them and there is no etcd (sqlite), so they would
+only produce permanent `TargetDown` alerts.
+
+| UI | Access |
+|---|---|
+| Grafana | https://grafana.homelab.local — `admin` / `GRAFANA_PASS` in `.homelab.env` |
+| Prometheus | `kubectl -n monitoring port-forward svc/monitoring-kube-prometheus-prometheus 9090` |
+| Alertmanager | `kubectl -n monitoring port-forward svc/monitoring-kube-prometheus-alertmanager 9093` |
+| Alert sink | `kubectl -n monitoring port-forward deploy/alert-sink 8081:8080` → http://localhost:8081 |
+
+Only Grafana is published through the ingress; Prometheus and Alertmanager stay
+internal. `setup.sh` creates the `monitoring` namespace and the `grafana-admin` /
+`homelab-tls` secrets before ArgoCD syncs, because Grafana cannot start without
+them (and `wait_for_gitops` would otherwise deadlock).
+
+**Alerting** — Alertmanager keeps its default inhibit rules and routes
+Watchdog/InfoInhibitor to the null receiver; everything else goes to
+`alert-sink` (`gitops-seed/manifests/alert-sink`), a small in-cluster webhook
+receiver that keeps the newest 100 alerts in memory and renders them as a table
+at `/`. Nothing leaves the machine. Chart-default rules cover node down,
+crash loops, pending pods, disk filling, API-server errors, etc. The sink is
+in-memory only (alerts are cleared by a restart); Alertmanager remains the
+source of truth.
+
+Grafana currently uses the local admin. Wiring it to Dex SSO is the natural
+next step (a new static client + secret, like ArgoCD/Gitea).
+
+Caveat: node-exporter runs inside the k3d node containers, so its filesystem
+metrics describe the cluster's data volume — not the free space of the WSL /
+Windows host disk.
 
 ## SSO (ArgoCD + Gitea)
 

@@ -31,7 +31,7 @@ GITEA_USER="gitea-admin"
 REPO_NAME="homelab"
 K3D_CONTEXT="k3d-${CLUSTER_NAME}"
 ENV_FILE="${SCRIPT_DIR}/.homelab.env"
-HOSTS_LINE="127.0.0.1 gitea.homelab.local argocd.homelab.local demo.homelab.local floci.homelab.local dex.homelab.local"
+HOSTS_LINE="127.0.0.1 gitea.homelab.local argocd.homelab.local demo.homelab.local floci.homelab.local dex.homelab.local grafana.homelab.local"
 FLOCI_ENDPOINT="http://floci.homelab.local"
 # floci's S3 buckets are the only stateful data in the lab; keep their copy on
 # the host (not in the repo: it is data, not config) so --destroy + setup
@@ -197,11 +197,21 @@ ensure_credentials() {
     printf 'DEX_ARGOCD_SECRET=%s\nDEX_GITEA_SECRET=%s\nDEX_SESSION_KEY=%s\n' "$DEX_ARGOCD_SECRET" "$DEX_GITEA_SECRET" "$DEX_SESSION_KEY" >> "$ENV_FILE"
     log "generated SSO credentials (saved to .homelab.env)"
   fi
+
+  # Grafana local admin (dex SSO can replace it later); generated once
+  if [ -z "${GRAFANA_PASS:-}" ]; then
+    GRAFANA_PASS="$(openssl rand -hex 12)"
+    printf 'GRAFANA_PASS=%s\n' "$GRAFANA_PASS" >> "$ENV_FILE"
+    log "generated Grafana admin password (saved to .homelab.env)"
+  fi
   chmod 600 "$ENV_FILE"
 }
 
 ensure_hosts() {
-  if grep -q "gitea.homelab.local" /etc/hosts 2>/dev/null; then return 0; fi
+  # grafana is the newest hostname; using it as the probe makes existing
+  # /etc/hosts files pick up a line that predates it (duplicate lines are
+  # harmless, same address)
+  if grep -q "grafana.homelab.local" /etc/hosts 2>/dev/null; then return 0; fi
   log "adding *.homelab.local hostnames to /etc/hosts (needs sudo)"
   if echo "$HOSTS_LINE" | sudo tee -a /etc/hosts >/dev/null; then
     log "hosts entry added"
@@ -307,12 +317,37 @@ ensure_tls_secrets() {
     return 0
   fi
   log "publishing the mkcert wildcard cert as secret 'homelab-tls'"
-  for ns in gitea argocd floci demo; do
+  for ns in gitea argocd floci demo monitoring; do
     kubectl create secret tls homelab-tls -n "$ns" \
       --cert="$tls_dir/homelab.pem" \
       --key="$tls_dir/homelab-key.pem" \
       --dry-run=client -o yaml | kubectl apply -f - >/dev/null
   done
+}
+
+# ----------------------------------------------------------------------------
+# Monitoring namespace + Grafana credentials, created before ArgoCD syncs the
+# monitoring app. If they only appeared after the sync, wait_for_gitops would
+# deadlock: the app cannot be Healthy until Grafana starts, and Grafana cannot
+# start without its admin secret.
+# ----------------------------------------------------------------------------
+ensure_monitoring_secrets() {
+  local ns=monitoring tls_dir="$HOME/.local/share/homelab-tls"
+  kubectl create namespace "$ns" --dry-run=client -o yaml | kubectl apply -f - >/dev/null
+  # shellcheck disable=SC1090
+  source "$ENV_FILE"
+  kubectl -n "$ns" create secret generic grafana-admin \
+    --from-literal=admin-user=admin \
+    --from-literal=admin-password="${GRAFANA_PASS:?missing GRAFANA_PASS in $ENV_FILE}" \
+    --dry-run=client -o yaml | kubectl apply -f - >/dev/null
+  if [ -f "$tls_dir/homelab.pem" ]; then
+    kubectl -n "$ns" create secret tls homelab-tls \
+      --cert="$tls_dir/homelab.pem" \
+      --key="$tls_dir/homelab-key.pem" \
+      --dry-run=client -o yaml | kubectl apply -f - >/dev/null
+  else
+    warn "no mkcert cert in $tls_dir — Grafana keeps traefik's default certificate"
+  fi
 }
 
 # ----------------------------------------------------------------------------
@@ -478,8 +513,12 @@ main() {
   ensure_hosts
   prepare_helm_repos
   tf_apply_root cluster-services     # root 1: Gitea + ArgoCD + ingresses
+  ensure_monitoring_secrets          # Grafana secret must exist before the app syncs
   seed_gitops_repo                   # create repo + push the seed
   tf_apply_root argocd-bootstrap     # root 2: repo connection + root app
+  # the seed force-pushes a new commit; poke ArgoCD so it does not wait for
+  # its 3-minute poll and wait_for_gitops sees newly added apps immediately
+  kubectl -n argocd annotate application root argocd.argoproj.io/refresh=normal --overwrite >/dev/null 2>&1 || true
   wait_for_gitops
   floci_restore_s3
   floci_start_ui
